@@ -126,7 +126,9 @@ fn tone(x: &[f32], f: f64) -> (f64, f64) {
         (a, b, (yy - a * cy - b * sy).max(0.0))
     };
     let w0 = 2.0 * std::f64::consts::PI * f / 48000.0;
-    let (mut lo, mut hi) = (w0 * (1.0 - 5e-4), w0 * (1.0 + 5e-4));
+    // A coarse search first: starting up may steer the pitch by up to 1200 millionths.
+    let best = (-30..=30).map(|k| w0 * (1.0 + k as f64 * 5e-5)).min_by(|a, b| fit(*a).2.total_cmp(&fit(*b).2)).unwrap();
+    let (mut lo, mut hi) = (best - w0 * 6e-5, best + w0 * 6e-5);
     for _ in 0..40 {
         let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
         if fit(a).2 < fit(b).2 { hi = b } else { lo = a }
