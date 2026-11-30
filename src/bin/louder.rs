@@ -1,0 +1,50 @@
+#![windows_subsystem = "windows"]
+//! The program people start.
+use eframe::egui::{Theme, ViewportBuilder};
+use lo::board::Board;
+use lo::{keep, wasapi, window};
+
+fn main() -> eframe::Result {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    match a.first().map(String::as_str) {
+        Some("watch") => {
+            wasapi::init();
+            keep::watchdog(a.get(1).and_then(|x| x.parse().ok()).unwrap_or(0));
+            return Ok(());
+        }
+        Some("fix") => {
+            wasapi::init();
+            let _ = keep::recover() + keep::sweep(&wasapi::sessions());
+            return Ok(());
+        }
+        _ => {}
+    }
+    wasapi::high_priority();
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::process::Command::new(me).args(["watch", &std::process::id().to_string()]).spawn();
+    }
+    let board = Board::open(Some(keep::journal_dir().join("settings.txt")));
+    let b = board.clone();
+    let worker = std::thread::spawn(move || b.run());
+    let opt = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Louder")
+            .with_inner_size([440.0, 560.0])
+            .with_min_inner_size([340.0, 260.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Louder",
+        opt,
+        Box::new(move |cc| {
+            window::fonts(&cc.egui_ctx);
+            match std::env::var("LO_THEME").as_deref() {
+                Ok("dark") => cc.egui_ctx.set_theme(Theme::Dark),
+                Ok("light") => cc.egui_ctx.set_theme(Theme::Light),
+                _ => {}
+            }
+            Ok(Box::new(window::Win::new(board, Some(worker))))
+        }),
+    )
+}
+

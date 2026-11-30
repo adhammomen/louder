@@ -1,0 +1,6 @@
+/target
+/soak
+/ui
+*.log
+*.bak
+sig1.html

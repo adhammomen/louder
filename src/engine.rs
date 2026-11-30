@@ -1,0 +1,507 @@
+//! Boosts one app: turn it down, capture it, play it back louder.
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::dsp::*;
+use crate::keep::*;
+use crate::tone::*;
+use crate::wasapi::*;
+
+/// Queue we steer for, in frames, measured just before each write: one device period plus a margin.
+const SMOOTH: f64 = 540.0;
+/// Ten milliseconds less delay. Depends on luck with the sound card's rhythm, so the first fault switches to SMOOTH.
+const QUICK: f64 = 180.0;
+const PERIOD: f64 = 480.0;
+const LOOK: usize = 72;
+
+#[derive(Default)]
+pub struct Stats {
+    pub blocks: AtomicU64,
+    pub underruns: AtomicU64,
+    pub trims: AtomicU64,
+    pub gaps: AtomicU64,
+    pub mutes: AtomicU64,
+    pub reopens: AtomicU64,
+    /// Largest delay between two wake-ups, in microseconds.
+    pub late: AtomicU64,
+    queue: AtomicU64,
+    ppm: AtomicU64,
+    age: AtomicU64,
+    peak: AtomicU32,
+}
+
+impl Stats {
+    pub fn queue_ms(&self) -> f64 {
+        f64::from_bits(self.queue.load(Relaxed)) / 48.0
+    }
+    pub fn ppm(&self) -> f64 {
+        f64::from_bits(self.ppm.load(Relaxed))
+    }
+    pub fn age_ms(&self) -> f64 {
+        f64::from_bits(self.age.load(Relaxed))
+    }
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak.load(Relaxed))
+    }
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "blocks {} underruns {} trims {} gaps {} mutes {} reopens {} queue {:.1} ms drift {:+.1} ppm late {:.1} ms age {:.1} ms peak {:.4}",
+            self.blocks.load(Relaxed),
+            self.underruns.load(Relaxed),
+            self.trims.load(Relaxed),
+            self.gaps.load(Relaxed),
+            self.mutes.load(Relaxed),
+            self.reopens.load(Relaxed),
+            self.queue_ms(),
+            self.ppm(),
+            self.late.load(Relaxed) as f64 / 1000.0,
+            self.age_ms(),
+            self.peak()
+        )
+    }
+}
+
+pub struct Shared {
+    pub stop: AtomicBool,
+    /// True once the app has closed.
+    pub gone: AtomicBool,
+    gain: AtomicU32,
+    level: AtomicU32,
+    eq: [AtomicU32; 5],
+    quick: AtomicBool,
+    pub stats: Stats,
+    pub keeper: Arc<Keeper>,
+    /// The app's processes. One keeper serves several boosts, so this says which sessions are ours.
+    family: Mutex<HashSet<u32>>,
+    /// Sessions opened since the start, and how many of them discovery has dealt with.
+    made: AtomicU64,
+    done: AtomicU64,
+    kick: Mutex<bool>,
+    kicked: Condvar,
+    /// A session we hold was found turned up again.
+    loose: AtomicBool,
+    /// Device the app plays on.
+    endpoint: Mutex<Option<String>>,
+    endpoint_rev: AtomicU64,
+}
+
+impl Shared {
+    pub fn set_gain(&self, g: f32) {
+        self.gain.store(g.to_bits(), Relaxed);
+    }
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Relaxed))
+    }
+    /// How much to bring loud and quiet together, 0 to 1.
+    pub fn set_level(&self, v: f32) {
+        self.level.store(v.to_bits(), Relaxed);
+    }
+    pub fn set_eq(&self, band: usize, db: f32) {
+        self.eq[band].store(db.to_bits(), Relaxed);
+    }
+    pub fn set_quick(&self, q: bool) {
+        self.quick.store(q, Relaxed);
+    }
+    /// Gives this app's volumes back.
+    fn give_back(&self) {
+        let f = self.family.lock().unwrap().clone();
+        self.keeper.put_back(|s| f.contains(&s.pid));
+    }
+    /// Wakes discovery.
+    fn wake(&self) {
+        *self.kick.lock().unwrap() = true;
+        self.kicked.notify_all();
+    }
+}
+
+pub struct Boost {
+    pub pid: u32,
+    pub shared: Arc<Shared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Some apps hand over to another process and exit. Follow the oldest survivor of the same family.
+pub fn follow(pid: u32) -> Option<u32> {
+    if started(pid).is_some() {
+        return Some(pid);
+    }
+    tree(pid).into_iter().filter_map(|p| started(p).map(|t| (t, p))).min().map(|x| x.1)
+}
+
+impl Boost {
+    pub fn start(pid: u32, gain: f32, ceil: f32, keeper: Arc<Keeper>) -> Result<Boost, String> {
+        init();
+        let pid = follow(pid).ok_or("the app is not running")?;
+        let me = std::process::id();
+        let sh = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            gain: AtomicU32::new(gain.to_bits()),
+            level: AtomicU32::new(0),
+            eq: Default::default(),
+            quick: AtomicBool::new(std::env::var_os("LO_QUICK").is_some()),
+            stats: Stats::default(),
+            keeper,
+            family: Mutex::new(tree(pid)),
+            made: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            kick: Mutex::new(false),
+            kicked: Condvar::new(),
+            loose: AtomicBool::new(false),
+            endpoint: Mutex::new(None),
+            endpoint_rev: AtomicU64::new(0),
+        });
+        // Runs inside Windows' own callback, so the new session is turned down before it plays a sound.
+        let s2 = sh.clone();
+        let mixer = Mixer::new(Arc::new(move |s: Sess| {
+            let mut f = s2.family.lock().unwrap();
+            if !f.contains(&s.pid) {
+                f.extend(tree(pid));
+            }
+            if s.pid == me || !f.contains(&s.pid) || s2.stop.load(SeqCst) {
+                return;
+            }
+            s2.made.fetch_add(1, SeqCst);
+            s2.wake();
+            if s2.keeper.remember(&s) {
+                let n = s.channels().len();
+                s.set_channels(&vec![ATT; n]);
+            }
+        }));
+        let loopback = Loopback::new(pid).map_err(|e| format!("cannot listen to the app: {e}"))?;
+        adopt(&sh, &mixer, pid, me);
+        let want = sh.endpoint.lock().unwrap().clone();
+        let render = Render::new(want.as_deref(), None).map_err(|e| {
+            sh.give_back();
+            format!("cannot open the sound device: {e}")
+        })?;
+        let a = sh.clone();
+        let t1 = std::thread::spawn(move || discover(a, mixer, pid, me));
+        let a = sh.clone();
+        let t2 = std::thread::spawn(move || audio(a, loopback, render, pid, ceil));
+        let a = sh.clone();
+        let t3 = std::thread::spawn(move || sentry(a));
+        Ok(Boost { pid, shared: sh, threads: vec![t1, t2, t3] })
+    }
+
+    pub fn stop(mut self) {
+        self.shut();
+    }
+
+    fn shut(&mut self) {
+        self.shared.stop.store(true, SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        self.shared.give_back();
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        self.shut();
+    }
+}
+
+/// Finds the app's sessions and turns each one down, journal first.
+fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) {
+    let family = {
+        let mut f = sh.family.lock().unwrap();
+        f.extend(tree(pid));
+        f.clone()
+    };
+    let all: Vec<Sess> = mixer.sessions().into_iter().filter(|s| s.pid != me && family.contains(&s.pid)).collect();
+    let fresh: Vec<Sess> = {
+        let held = sh.keeper.held.lock().unwrap();
+        all.iter().filter(|s| !held.contains_key(&s.id)).cloned().collect()
+    };
+    let fresh: Vec<Sess> = fresh.into_iter().filter(|s| sh.keeper.remember(s)).collect();
+    if !fresh.is_empty() {
+        let _ = save(&journal_of(me), &sh.keeper.orig.lock().unwrap());
+        for s in &fresh {
+            sh.keeper.held.lock().unwrap().insert(s.id.clone(), s.clone());
+            sh.keeper.watch(s.pid);
+        }
+    }
+    for s in &all {
+        let v = s.channels();
+        if !v.is_empty() && !v.iter().all(|x| down(*x)) && !sh.stop.load(SeqCst) {
+            s.set_channels(&vec![ATT; v.len()]);
+        }
+    }
+    // Play on the device the app is playing on.
+    if let Some(s) = all.iter().find(|s| s.active()) {
+        let mut e = sh.endpoint.lock().unwrap();
+        if e.as_deref() != Some(&s.endpoint) {
+            *e = Some(s.endpoint.clone());
+            sh.endpoint_rev.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+/// Session discovery is far too slow for the audio thread, so it has its own.
+fn discover(sh: Arc<Shared>, mut mixer: Mixer, pid: u32, me: u32) {
+    init();
+    let mut last = Instant::now();
+    while !sh.stop.load(SeqCst) {
+        let g = sh.kick.lock().unwrap();
+        let (mut g, _) = sh.kicked.wait_timeout_while(g, Duration::from_millis(100), |k| !*k).unwrap();
+        let kick = std::mem::take(&mut *g);
+        drop(g);
+        let due = last.elapsed() > Duration::from_millis(1000);
+        if kick || due {
+            let m = sh.made.load(SeqCst);
+            if due {
+                mixer.refresh();
+                last = Instant::now();
+            }
+            adopt(&sh, &mixer, pid, me);
+            sh.done.store(m, SeqCst);
+        }
+    }
+}
+
+/// Checks every 15 ms that every session is still turned down. Asking Windows can take 15 ms or more when it is busy,
+/// so this must never happen on the audio thread.
+fn sentry(sh: Arc<Shared>) {
+    init();
+    while !sh.stop.load(SeqCst) {
+        let f = sh.family.lock().unwrap().clone();
+        let held: Vec<Sess> = sh.keeper.held.lock().unwrap().values().filter(|s| f.contains(&s.pid)).cloned().collect();
+        if held.iter().any(|s| s.first_channel().is_some_and(|v| !down(v)) && s.active()) {
+            sh.loose.store(true, SeqCst);
+            sh.wake();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
+    init();
+    pro_audio();
+    let st = &sh.stats;
+    let app = Wait::open(pid);
+    let mut lim = Limiter::new(ceil, LOOK, 0.12);
+    let mut drift = Drift::new();
+    let mut pilot = Pilot::new();
+    let mut inb: Vec<[f32; 2]> = Vec::with_capacity(9600);
+    let mut buf = vec![[0.0f32; 2]; 9600];
+    let mut rev = sh.endpoint_rev.load(SeqCst);
+    let mut hold = 4800u32;
+    let mut open = 0.0f32;
+    let mut quick = sh.quick.load(Relaxed);
+    let mut base = if quick { QUICK } else { SMOOTH };
+    let mut spoiled = false;
+    let mut expect: Option<u32> = None;
+    let mut eq = Eq::default();
+    let mut level = Level::default();
+    let mut target = base;
+    let (mut qavg, mut aavg) = (base, 0.0f64);
+    let mut g_now = sh.gain();
+    let mut min_pad = u32::MAX;
+    let mut trim_at = Instant::now() + Duration::from_secs(1);
+    let begin = Instant::now();
+    let mut woke = Instant::now();
+    let mut last_pkt = Instant::now();
+    let trace = std::env::var_os("LO_TRACE").is_some();
+    let mut hist = std::collections::VecDeque::with_capacity(16);
+    let mut dump = 0;
+    let mut dead = false;
+    // Starting up leaves a backlog. Playing it would add its length to the delay for good.
+    while let Ok(Some(_)) = lb.read(&mut inb) {
+        inb.clear();
+    }
+    let _ = out.silence((base + PERIOD) as u32);
+    let _ = out.start();
+
+    while !sh.stop.load(SeqCst) {
+        lb.wait(20);
+        let gap = woke.elapsed();
+        woke = Instant::now();
+        let warm = begin.elapsed() > Duration::from_secs(1);
+        if warm {
+            st.late.fetch_max(gap.as_micros() as u64, Relaxed);
+        }
+        if app.as_ref().is_none_or(|a| a.ended(0)) {
+            sh.gone.store(true, SeqCst);
+            break;
+        }
+        // The sound device changed or disappeared.
+        let r = sh.endpoint_rev.load(SeqCst);
+        if r != rev || dead {
+            let want = sh.endpoint.lock().unwrap().clone();
+            if dead || want.as_deref() != Some(&out.endpoint) {
+                match Render::new(want.as_deref(), None) {
+                    Ok(o) => {
+                        out = o;
+                        let _ = out.silence((target + PERIOD) as u32);
+                        let _ = out.start();
+                        pilot.reset();
+                        dead = false;
+                        st.reopens.fetch_add(1, Relaxed);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+            rev = r;
+        }
+        loop {
+            inb.clear();
+            let (fl, q) = match lb.read(&mut inb) {
+                Ok(Some(x)) => x,
+                _ => break,
+            };
+            let k = inb.len();
+            let age = now().saturating_sub(q) as f64 / 1e4;
+            if trace {
+                hist.push_back((begin.elapsed().as_secs_f64(), last_pkt.elapsed().as_secs_f64() * 1e3, age, out.pad().unwrap_or(9999), inb.len(), fl));
+                if hist.len() > 12 {
+                    hist.pop_front();
+                }
+                if warm && (last_pkt.elapsed().as_micros() > 15000 || hist.back().unwrap().3 == 0) {
+                    dump = 6;
+                }
+                if dump > 0 {
+                    dump -= 1;
+                    if dump == 0 {
+                        for h in &hist {
+                            eprintln!("  {:.4}s +{:.1} ms age {:.1} queue {} frames {} flags {}", h.0, h.1, h.2, h.3, h.4, h.5);
+                        }
+                        eprintln!("  --");
+                    }
+                }
+            }
+            last_pkt = Instant::now();
+            st.blocks.fetch_add(1, Relaxed);
+            aavg += (age - aavg) * 0.01;
+            if fl & 1 != 0 && warm {
+                st.gaps.fetch_add(1, Relaxed);
+            }
+            // Never amplify something that is not turned down. That would be painfully loud.
+            let pk = inb.iter().fold(0.0f32, |m, v| m.max(v[0].abs()).max(v[1].abs()));
+            let bad = pk > ATT * 1.5 || sh.made.load(SeqCst) != sh.done.load(SeqCst) || sh.loose.swap(false, SeqCst);
+            if bad {
+                st.mutes.fetch_add(1, Relaxed);
+                hold = 4800;
+                open = 0.0;
+                sh.wake();
+                lim.reset();
+                eq.reset();
+            }
+            for v in inb.iter_mut() {
+                if !(v[0].is_finite() && v[1].is_finite()) {
+                    *v = [0.0; 2];
+                }
+                *v = [v[0] / ATT, v[1] / ATT];
+            }
+            level.run(&mut inb, f32::from_bits(sh.level.load(Relaxed)));
+            let bands = std::array::from_fn(|i| f32::from_bits(sh.eq[i].load(Relaxed)));
+            eq.run(&mut inb, &bands);
+            let g_to = sh.gain();
+            let g_step = (g_to - g_now) / k.max(1) as f32;
+            let mut peak = 0.0f32;
+            for v in inb.iter_mut() {
+                if hold > 0 {
+                    hold -= 1;
+                } else if open < 1.0 {
+                    open = (open + 1.0 / 960.0).min(1.0);
+                }
+                g_now += g_step;
+                let g = g_now * open;
+                *v = lim.step([v[0] * g, v[1] * g]);
+                peak = peak.max(v[0].abs()).max(v[1].abs());
+            }
+            g_now = g_to;
+            st.peak.store(peak.max(st.peak() * 0.9).to_bits(), Relaxed);
+            if dead {
+                continue;
+            }
+            let pad = match out.pad() {
+                Ok(p) => p,
+                Err(_) => {
+                    dead = true;
+                    continue;
+                }
+            };
+            if warm {
+                qavg += (pad as f64 - qavg) * 0.005;
+                min_pad = min_pad.min(pad);
+            }
+            // Changed by the user, or given up on after a fault.
+            if sh.quick.load(Relaxed) != quick {
+                quick = !quick;
+                spoiled = false;
+                base = if quick { QUICK } else { SMOOTH };
+                target = base;
+            }
+            // The card found less than one period waiting: it plays silence and leaves what is there.
+            let starved = warm && expect.is_some_and(|e| pad as f64 > e as f64 + 240.0);
+            if starved && quick && !spoiled {
+                spoiled = true;
+                base = SMOOTH;
+                target = SMOOTH;
+                st.underruns.fetch_add(1, Relaxed);
+            }
+            if pad == 0 {
+                if warm {
+                    st.underruns.fetch_add(1, Relaxed);
+                    target = (target + 120.0).min(base + 480.0);
+                }
+                let _ = out.silence(target as u32);
+                pilot.reset();
+                trim_at = Instant::now() + Duration::from_secs(5);
+                min_pad = u32::MAX;
+            } else {
+                drift.ratio = pilot.step(pad as f64 - target, k as f64 / 48000.0, begin.elapsed().as_secs() < 15);
+            }
+            let mut n = drift.run(&inb, &mut buf);
+            // While muted there is nothing to hear, so the queue can be set right at once.
+            if open == 0.0 || begin.elapsed() < Duration::from_millis(500) {
+                let over = pad as f64 - target;
+                if over > 0.0 {
+                    n -= (over as usize).min(n);
+                } else if open == 0.0 && pad > 0 && over < -1.0 {
+                    let _ = out.silence((-over) as u32);
+                }
+                pilot.reset();
+            }
+            // A long stall can leave a surplus that steering would take minutes to remove: cut it once, cross-faded.
+            let mut off = 0;
+            if n > 0 && Instant::now() > trim_at {
+                if min_pad != u32::MAX && min_pad as f64 > target + 720.0 && n > 384 {
+                    let cut = ((min_pad as f64 - target) as usize).min(n - 192);
+                    off = cut;
+                    for i in 0..96 {
+                        let w = (i + 1) as f32 / 97.0;
+                        for c in 0..2 {
+                            buf[off + i][c] = buf[off + i][c] * w + buf[i][c] * (1.0 - w);
+                        }
+                    }
+                    pilot.reset();
+                    st.trims.fetch_add(1, Relaxed);
+                }
+                min_pad = u32::MAX;
+                // Starting an app's sound is the busiest moment, so look more often then.
+                trim_at = Instant::now() + Duration::from_secs(if begin.elapsed().as_secs() < 15 { 1 } else { 5 });
+            }
+            if pad as usize + (n - off) <= out.size as usize && out.write(&buf[off..n]).is_err() {
+                dead = true;
+            }
+            expect = Some(pad.max(1));
+            st.queue.store(qavg.to_bits(), Relaxed);
+            st.ppm.store(pilot.ppm.to_bits(), Relaxed);
+            st.age.store(aavg.to_bits(), Relaxed);
+        }
+    }
+    // Put the app back before our own sound stops, so there is no gap in which it is nearly silent.
+    sh.give_back();
+    if sh.gone.load(SeqCst) {
+        sh.stop.store(true, SeqCst);
+    }
+}

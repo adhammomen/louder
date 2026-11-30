@@ -1,0 +1,570 @@
+//! Tests against real Windows audio. Every signal is at -66 dBFS and the output is capped at 2%, so nothing is heard.
+use lo::{keep, wasapi::*};
+use std::io::Write as _;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Media::Audio::*;
+use windows::core::*;
+
+const AMP: f64 = 0.0005;
+
+fn ms(n: u64) {
+    std::thread::sleep(Duration::from_millis(n));
+}
+
+/// A pretend app: plays a tone or noise. `two` opens a second session half way; `rate` pretends its clock is wrong.
+fn source(kind: &str, secs: f64, two: bool) {
+    let r = Render::new(None, None).unwrap();
+    let mut r2: Option<Render> = None;
+    let (mut n, mut n2, mut seed) = (0u64, 0u64, 88172645463325252u64);
+    r.start().unwrap();
+    let t = Instant::now();
+    let tau = 2.0 * std::f64::consts::PI;
+    while t.elapsed().as_secs_f64() < secs {
+        let k = r.size - r.pad().unwrap_or(0);
+        let x: Vec<[f32; 2]> = (0..k)
+            .map(|i| {
+                let v = if kind == "noise" {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    AMP * (seed as f64 / u64::MAX as f64 * 2.0 - 1.0)
+                } else {
+                    AMP * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()
+                };
+                [v as f32; 2]
+            })
+            .collect();
+        let _ = r.write(&x);
+        n += k as u64;
+        if two && r2.is_none() && t.elapsed().as_secs_f64() > secs / 2.0 {
+            let q = Render::new(None, Some(&GUID::from_u128(now() as u128 | 0x4000_8000 << 64))).unwrap();
+            q.start().unwrap();
+            r2 = Some(q);
+        }
+        if let Some(q) = &r2 {
+            let k = q.size - q.pad().unwrap_or(0);
+            let x: Vec<[f32; 2]> =
+                (0..k).map(|i| [(AMP * (tau * 1700.0 * ((n2 + i as u64) % 48000) as f64 / 48000.0).sin()) as f32; 2]).collect();
+            let _ = q.write(&x);
+            n2 += k as u64;
+        }
+        ms(5);
+    }
+}
+
+/// Records what a process plays.
+struct Rec {
+    stop: Arc<AtomicBool>,
+    th: std::thread::JoinHandle<(u64, Vec<f32>)>,
+}
+impl Rec {
+    fn new(pid: u32) -> Rec {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, (tx, rx)) = (stop.clone(), std::sync::mpsc::channel());
+        let th = std::thread::spawn(move || {
+            init();
+            pro_audio();
+            let l = Loopback::new(pid).unwrap();
+            tx.send(()).unwrap();
+            let (mut q0, mut out, mut b) = (0, Vec::<f32>::new(), Vec::new());
+            while !s.load(SeqCst) {
+                l.wait(20);
+                loop {
+                    b.clear();
+                    let Ok(Some((_, q))) = l.read(&mut b) else { break };
+                    if q0 == 0 {
+                        q0 = q;
+                    }
+                    let want = ((q - q0) as f64 * 0.0048 + 0.5) as usize;
+                    while out.len() + 240 < want {
+                        out.push(0.0);
+                    }
+                    out.extend(b.iter().map(|v| v[0]));
+                }
+            }
+            (q0, out)
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(8));
+        Rec { stop, th }
+    }
+    fn end(self) -> (u64, Vec<f32>) {
+        self.stop.store(true, SeqCst);
+        self.th.join().unwrap()
+    }
+}
+
+fn record(pid: u32, t: u64) -> Vec<f32> {
+    let r = Rec::new(pid);
+    ms(t);
+    r.end().1
+}
+
+/// Amplitude of the tone and signal to everything else. Finds the exact pitch first: drift steering moves it slightly.
+fn tone(x: &[f32], f: f64) -> (f64, f64) {
+    let x = &x[x.len() / 4..];
+    let n = x.len() / 4800 * 4800;
+    if n < 9600 {
+        return (0.0, 0.0);
+    }
+    let fit = |w: f64| {
+        let (mut cc, mut ss, mut cs, mut cy, mut sy, mut yy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (i, y) in x[..n].iter().enumerate() {
+            let (s, c) = (w * i as f64).sin_cos();
+            let y = *y as f64;
+            cc += c * c;
+            ss += s * s;
+            cs += c * s;
+            cy += c * y;
+            sy += s * y;
+            yy += y * y;
+        }
+        let det = cc * ss - cs * cs;
+        let (a, b) = ((cy * ss - sy * cs) / det, (sy * cc - cy * cs) / det);
+        (a, b, (yy - a * cy - b * sy).max(0.0))
+    };
+    let w0 = 2.0 * std::f64::consts::PI * f / 48000.0;
+    let (mut lo, mut hi) = (w0 * (1.0 - 5e-4), w0 * (1.0 + 5e-4));
+    for _ in 0..40 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if fit(a).2 < fit(b).2 { hi = b } else { lo = a }
+    }
+    let (a, b, e) = fit((lo + hi) / 2.0);
+    let p = (a * a + b * b) / 2.0 * n as f64;
+    ((a * a + b * b).sqrt(), 10.0 * (p / (e + 1e-30)).log10())
+}
+
+/// Places where a pure tone jumps or stops: what an ear hears as a click. Returns (clicks, frames).
+struct Clicks {
+    a: f64,
+    b: f64,
+    c: f64,
+    skip: u32,
+    pub n: u64,
+    pub clicks: u64,
+    pub when: Vec<f64>,
+}
+impl Clicks {
+    fn new(f: f64) -> Clicks {
+        let c = 2.0 * (2.0 * std::f64::consts::PI * f / 48000.0).cos();
+        Clicks { a: 0.0, b: 0.0, c, skip: 48000, n: 0, clicks: 0, when: vec![] }
+    }
+    fn feed(&mut self, y: f64, amp: f64) {
+        let e = (y - self.c * self.b + self.a).abs();
+        self.a = self.b;
+        self.b = y;
+        self.n += 1;
+        if self.skip > 0 {
+            self.skip -= 1;
+        } else if e > amp * 0.01 {
+            self.clicks += 1;
+            self.when.push(self.n as f64 / 48000.0);
+            self.skip = 4800;
+        }
+    }
+}
+
+fn me() -> String {
+    std::env::current_exe().unwrap().to_string_lossy().into_owned()
+}
+fn lo_exe() -> String {
+    std::env::current_exe().unwrap().with_file_name("lo.exe").to_string_lossy().into_owned()
+}
+fn src(kind: &str, secs: f64, two: bool) -> Child {
+    let c = Command::new(me()).args(["src", kind, &secs.to_string(), if two { "two" } else { "" }]).spawn().unwrap();
+    ms(1000);
+    c
+}
+fn eng(pid: u32, gain: f64, secs: f64) -> Child {
+    let a = ["run".to_string(), pid.to_string(), gain.to_string(), secs.to_string(), "0.02".to_string()];
+    Command::new(lo_exe()).args(a).stdout(Stdio::piped()).spawn().unwrap()
+}
+fn finish(mut c: Child) -> String {
+    let o = c.stdout.take();
+    let _ = c.wait();
+    let mut s = String::new();
+    if let Some(mut o) = o {
+        use std::io::Read;
+        let _ = o.read_to_string(&mut s);
+    }
+    s.lines().last().unwrap_or("").to_string()
+}
+fn kill(mut c: Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
+fn vol(pid: u32) -> f32 {
+    let t = tree(pid);
+    let v: Vec<f32> = sessions().iter().filter(|s| t.contains(&s.pid)).flat_map(|s| s.channels()).collect();
+    if v.is_empty() { -1.0 } else { v.into_iter().fold(1.0, f32::min) }
+}
+fn up(pid: u32) {
+    for s in sessions() {
+        if s.pid == pid {
+            s.set_channels(&vec![1.0; s.channels().len()]);
+        }
+    }
+}
+fn wait_up(pid: u32, max: u64) -> u64 {
+    let t = Instant::now();
+    while vol(pid) < 0.9 && (t.elapsed().as_millis() as u64) < max {
+        ms(3);
+    }
+    t.elapsed().as_millis() as u64
+}
+fn killall() {
+    let m = std::process::id();
+    for p in processes() {
+        if p.exe == "lo.exe" && p.pid != m {
+            let _ = Command::new("taskkill").args(["/F", "/PID", &p.pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+fn slider(pid: u32, v: f32) {
+    unsafe {
+        for (_, d) in endpoints().unwrap() {
+            let e = manager(&d).unwrap().GetSessionEnumerator().unwrap();
+            for i in 0..e.GetCount().unwrap() {
+                let c: IAudioSessionControl2 = e.GetSession(i).unwrap().cast().unwrap();
+                if c.GetProcessId() == Ok(pid) {
+                    let _ = c.cast::<ISimpleAudioVolume>().unwrap().SetMasterVolume(v, std::ptr::null());
+                }
+            }
+        }
+    }
+}
+fn peak(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |m, v| m.max(v.abs()))
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let num = |i: usize, d: f64| a.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
+    init();
+    match a.first().map(String::as_str) {
+        Some("src") => return source(&a[1], num(2, 10.0), a.get(3).is_some_and(|x| x == "two")),
+        Some("app") => return app(&a[1], &a[2..]),
+        Some("soak") => return soak(num(1, 60.0), a.get(2).is_some_and(|x| x == "busy"), num(3, 2.0)),
+        _ => {}
+    }
+    let only = a.first().cloned().unwrap_or_default();
+    let on = |t: &str| only.is_empty() || only.split(',').any(|x| x == t);
+    let say = |s: String| {
+        println!("{s}");
+        let _ = std::io::stdout().flush();
+    };
+
+    let s = src("tone", 8.0, false);
+    slider(s.id(), 1.0);
+    up(s.id());
+    ms(300);
+    let (base, snr) = tone(&record(s.id(), 1500), 1000.0);
+    assert!(snr > 100.0, "the reference recording is not clean, run again");
+    say(format!("untouched: {base:.4e} (sent {AMP:.4e}), {snr:.1} dB, volume {}", vol(s.id())));
+    kill(s);
+    ms(600);
+
+    if on("gain") {
+        for g in [1.0, 2.0, 4.0, 8.0] {
+            let s = src("tone", 20.0, false);
+            let e = eng(s.id(), g, 7.0);
+            ms(3500);
+            let (ro, ra) = (Rec::new(e.id()), Rec::new(s.id()));
+            ms(2500);
+            let (ao, so) = tone(&ro.end().1, 1000.0);
+            let (al, _) = tone(&ra.end().1, 1000.0);
+            let last = finish(e);
+            say(format!("gain {g}: x{:.4}, {so:.1} dB clean, original {:.1} dB below, after stop {} | {last}", ao / base, 20.0 * (ao / al).log10(), vol(s.id())));
+            kill(s);
+            ms(600);
+        }
+    }
+    if on("delay") {
+        let s = src("noise", 40.0, false);
+        let e = eng(s.id(), 2.0, 24.0);
+        ms(6000);
+        for _ in 0..5 {
+            let (ro, ra) = (Rec::new(e.id()), Rec::new(s.id()));
+            ms(1800);
+            let ((qo, o), (qa, l)) = (ro.end(), ra.end());
+            let off = ((qa as f64 - qo as f64) * 0.0048).round() as i64;
+            let best = (-2400i64..9600)
+                .map(|lag| {
+                    let v: f64 = (0..24000)
+                        .step_by(3)
+                        .map(|i| {
+                            let j = 12000 + lag + off + i;
+                            if j < 0 || j as usize >= o.len() { 0.0 } else { l[12000 + i as usize] as f64 * o[j as usize] as f64 }
+                        })
+                        .sum();
+                    (v.abs(), lag)
+                })
+                .fold((0.0, 0), |m, x| if x.0 > m.0 { x } else { m });
+            say(format!("added delay {:.1} ms", best.1 as f64 / 48.0));
+        }
+        say(finish(e));
+        kill(s);
+        ms(600);
+    }
+    if on("kill") {
+        let mut worst = 0;
+        for _ in 0..10 {
+            let s = src("tone", 30.0, false);
+            let e = eng(s.id(), 2.0, 60.0);
+            ms(1800);
+            let before = vol(s.id());
+            kill(e);
+            let t = wait_up(s.id(), 10000);
+            worst = worst.max(t);
+            if !keep::down(before) || vol(s.id()) < 0.9 {
+                say(format!("  FAILED: boosted at {before}, after {}", vol(s.id())));
+            }
+            kill(s);
+            ms(600);
+        }
+        say(format!("engine killed 10 times: slowest return {worst} ms"));
+    }
+    if on("close") {
+        let g = Command::new(lo_exe()).args(["guard", "900"]).stdout(Stdio::null()).spawn().unwrap();
+        let (mut bad, mut worst) = (0, 0);
+        for z in 0..25u64 {
+            let s = src("tone", 60.0, false);
+            let e = eng(s.id(), 2.0, 60.0);
+            ms(1200 + z % 5 * 200);
+            if z % 3 == 2 {
+                let keepid = g.id();
+                for p in processes() {
+                    if p.exe == "lo.exe" && p.pid != keepid {
+                        let _ = Command::new("taskkill").args(["/F", "/PID", &p.pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    }
+                }
+            }
+            kill(s);
+            let last = finish(e);
+            let _ = last;
+            ms(300 + z % 4 * 700);
+            let s = Command::new(me()).args(["src", "tone", "10"]).spawn().unwrap();
+            let t0 = Instant::now();
+            while vol(s.id()) < 0.0 && t0.elapsed().as_millis() < 3000 {
+                ms(2);
+            }
+            let t = wait_up(s.id(), 4000);
+            worst = worst.max(t);
+            if vol(s.id()) < 0.9 {
+                bad += 1;
+                say(format!("  FAILED run {z}: {}", vol(s.id())));
+            }
+            kill(s);
+            ms(500);
+        }
+        kill(g);
+        say(format!("closed while boosted and reopened, 25 times: {bad} stuck, slowest return {worst} ms"));
+    }
+    if on("drag") {
+        let s = src("tone", 60.0, false);
+        let e = eng(s.id(), 2.0, 18.0);
+        ms(2500);
+        let r = Rec::new(e.id());
+        let mut seed = 12345u64;
+        for _ in 0..30 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ms(300 + (seed >> 40) % 120);
+            slider(s.id(), 0.05 + 0.95 * ((seed >> 33) as f32 / (1u64 << 31) as f32));
+        }
+        ms(600);
+        let x = r.end().1;
+        say(format!("slider dragged 30 times: loudest {:.2} times what is expected", peak(&x) as f64 / (AMP * 2.0)));
+        slider(s.id(), 1.0);
+        kill(e);
+        kill(s);
+        ms(600);
+    }
+    if on("stream") {
+        let mut w = 0.0f64;
+        for _ in 0..20 {
+            let s = src("tone", 6.0, true);
+            let e = eng(s.id(), 2.0, 4.6);
+            ms(1200);
+            let r = Rec::new(e.id());
+            ms(2800);
+            w = w.max(peak(&r.end().1) as f64);
+            finish(e);
+            kill(s);
+        }
+        say(format!("new stream while boosted, 20 times: loudest {:.2} times both streams together", w / (AMP * 4.0)));
+    }
+    if on("reset") {
+        // Something else puts the app back to full while it is boosted: must be muted, never amplified.
+        let mut w = 0.0f64;
+        let s = src("tone", 60.0, false);
+        let e = eng(s.id(), 2.0, 40.0);
+        ms(2500);
+        let r = Rec::new(e.id());
+        for _ in 0..20 {
+            up(s.id());
+            ms(500);
+        }
+        w = w.max(peak(&r.end().1) as f64);
+        say(format!("volume reset by another program 20 times: loudest {:.2} times what is expected, now {}", w / (AMP * 2.0), vol(s.id())));
+        kill(e);
+        kill(s);
+        ms(600);
+    }
+    if on("power") {
+        let s = src("tone", 60.0, false);
+        let _e = eng(s.id(), 2.0, 60.0);
+        ms(2500);
+        killall();
+        kill(s);
+        ms(1500);
+        let s = src("tone", 20.0, false);
+        let v = vol(s.id());
+        let _ = Command::new(lo_exe()).arg("fix").stdout(Stdio::null()).status();
+        say(format!("everything killed at once: next launch {v}, after our repair {}", vol(s.id())));
+        kill(s);
+    }
+    if on("short") {
+        soak(60.0, false, 2.0);
+    }
+    if on("busy") {
+        soak(120.0, true, 2.0);
+    }
+    say("DONE".into());
+}
+
+/// Listens to the engine's output the whole time and counts every click.
+fn soak(secs: f64, busy: bool, gain: f64) {
+    let s = src("tone", secs + 60.0, false);
+    up(s.id());
+    let e = eng(s.id(), gain, secs + 12.0);
+    let epid = e.id();
+    ms(4000);
+    let go = Arc::new(AtomicBool::new(true));
+    let mut burn = vec![];
+    if busy {
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            let g = go.clone();
+            burn.push(std::thread::spawn(move || {
+                let mut z = 1.0f64;
+                while g.load(Relaxed) {
+                    z = (z + 1.0).sqrt();
+                }
+                z
+            }));
+        }
+    }
+    let gaps = Arc::new(AtomicU64::new(0));
+    let listen = |pid: u32, amp: f64| {
+        let state = Arc::new(Mutex::new(Clicks::new(1000.0)));
+        let (st, gp, g2) = (state.clone(), gaps.clone(), go.clone());
+        let th = std::thread::spawn(move || {
+            init();
+            pro_audio();
+            let l = Loopback::new(pid).unwrap();
+            let mut b = Vec::with_capacity(9600);
+            let mut first = true;
+            while g2.load(Relaxed) {
+                l.wait(20);
+                loop {
+                    b.clear();
+                    let Ok(Some((fl, _))) = l.read(&mut b) else { break };
+                    if fl & 1 != 0 && !first {
+                        gp.fetch_add(1, Relaxed);
+                    }
+                    first = false;
+                    let mut c = st.lock().unwrap();
+                    for v in &b {
+                        c.feed(v[0] as f64, amp);
+                    }
+                }
+            }
+        });
+        (state, th)
+    };
+    let (state, th) = listen(epid, AMP * gain);
+    let (own, th2) = listen(s.id(), AMP * keep::ATT as f64);
+    let t = Instant::now();
+    let mut next = 60.0;
+    while t.elapsed().as_secs_f64() < secs {
+        ms(200);
+        if t.elapsed().as_secs_f64() > next {
+            let c = state.lock().unwrap();
+            println!("t={:.0}s heard {:.0}s clicks {} at {:?}, the app's own {} (recorder gaps {})", next, c.n as f64 / 48000.0, c.clicks, c.when.iter().rev().take(5).map(|x| x.round()).collect::<Vec<_>>(), own.lock().unwrap().clicks, gaps.load(Relaxed));
+            let _ = std::io::stdout().flush();
+            next += if secs > 1000.0 { 300.0 } else { 60.0 };
+        }
+    }
+    go.store(false, SeqCst);
+    let _ = th.join();
+    let _ = th2.join();
+    for b in burn {
+        let _ = b.join();
+    }
+    {
+        let c = state.lock().unwrap();
+        println!("soak {secs:.0}s{}: heard {:.0}s, clicks {}, the app's own {} (recorder gaps {})", if busy { " with every core busy" } else { "" }, c.n as f64 / 48000.0, c.clicks, own.lock().unwrap().clicks, gaps.load(Relaxed));
+    }
+    println!("  {}", finish(e));
+    kill(s);
+    let _ = std::io::stdout().flush();
+}
+
+/// Boosts a real program that is already set up to play a quiet 1 kHz tone.
+fn app(exe: &str, args: &[String]) {
+    let open = || {
+        let c = Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        ms(8000);
+        let pid = lo::engine::follow(c.id()).unwrap_or(c.id());
+        println!("opened as {} now {pid}; sessions {:?}", c.id(), state(pid));
+        pid
+    };
+    let close = |pid: u32| {
+        for p in tree(pid) {
+            let _ = Command::new("taskkill").args(["/F", "/PID", &p.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        ms(2500);
+    };
+    let mut pid = open();
+    let (base, snr) = tone(&record(pid, 2000), 1000.0);
+    println!("original {base:.4e}, {snr:.1} dB clean");
+    for g in [2.0, 4.0] {
+        let e = eng(pid, g, 45.0);
+        ms(4000);
+        let (amp, snr) = tone(&record(e.id(), 3000), 1000.0);
+        let (leak, _) = tone(&record(pid, 1500), 1000.0);
+        // The app is recorded too: its own clicks are not ours.
+        let (ro, ra) = (Rec::new(e.id()), Rec::new(pid));
+        ms(30000);
+        let (mut c, mut own) = (Clicks::new(1000.0), Clicks::new(1000.0));
+        ro.end().1.iter().for_each(|y| c.feed(*y as f64, amp));
+        let q = base * keep::ATT as f64;
+        ra.end().1.iter().for_each(|y| own.feed(*y as f64, q));
+        println!("gain {g}: x{:.4}, {snr:.1} dB clean, original {:.1} dB below, clicks in 30 s {} at {:?}, the app's own {} at {:?}; {:?}", amp / base, 20.0 * (amp / leak.max(1e-12)).log10(), c.clicks, c.when, own.clicks, own.when, state(pid));
+        println!("  {}", finish(e));
+        println!("  after stop {:?}", state(pid));
+    }
+    let g = Command::new(lo_exe()).args(["guard", "120"]).stdout(Stdio::null()).spawn().unwrap();
+    for k in 0..4 {
+        let e = eng(pid, 2.0, 60.0);
+        ms(3000);
+        if k % 2 == 1 {
+            kill(e);
+            close(pid);
+        } else {
+            close(pid);
+            finish(e);
+        }
+        pid = open();
+        ms(500);
+        println!("{} and reopened: {:?}", if k % 2 == 1 { "engine killed, app killed" } else { "app killed while boosted" }, state(pid));
+    }
+    kill(g);
+    close(pid);
+}
+
+fn state(pid: u32) -> Vec<(u32, bool, Vec<f32>)> {
+    let t = tree(pid);
+    sessions().iter().filter(|s| t.contains(&s.pid)).map(|s| (s.pid, s.active(), s.channels())).collect()
+}
