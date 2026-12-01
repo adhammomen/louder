@@ -351,7 +351,6 @@ mod tests {
             key: "film".into(),
             name: "Film".into(),
             path: String::new(),
-            root: 1,
             playing: true,
             heard: true,
             peak: 0.2,

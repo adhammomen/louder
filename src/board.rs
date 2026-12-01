@@ -55,7 +55,6 @@ pub struct App {
     pub key: String,
     pub name: String,
     pub path: String,
-    pub root: u32,
     pub playing: bool,
     /// Has played something since we started: such apps come first.
     pub heard: bool,
@@ -121,7 +120,8 @@ impl Board {
         init();
         recover();
         let keeper = Arc::new(Keeper::new(true));
-        let mut boosts: HashMap<String, Boost> = HashMap::new();
+        // One for each running copy of a program: two windows of a player are two separate sounds.
+        let mut boosts: HashMap<(String, u32), Boost> = HashMap::new();
         let mut errors: HashMap<String, (String, Instant)> = HashMap::new();
         let mut info: HashMap<u32, Option<(String, String)>> = HashMap::new();
         let mut heard: HashSet<String> = HashSet::new();
@@ -167,10 +167,7 @@ impl Board {
                         self.want.lock().unwrap().insert(key.clone(), w);
                     }
                 }
-                let b = boosts.get(&key);
-                if b.is_some_and(|b| !g.family.contains(&b.pid)) || (b.is_some() && !w.needs_engine()) {
-                    boosts.remove(&key);
-                }
+                boosts.retain(|(k, root), _| *k != key || (w.needs_engine() && g.roots.contains_key(root)));
                 if touched.contains(&key) {
                     errors.remove(&key);
                     for s in &g.sessions {
@@ -179,32 +176,40 @@ impl Board {
                 }
                 let blocked = errors.get(&key).is_some_and(|e| e.1.elapsed() < Duration::from_secs(5));
                 let playing = g.sessions.iter().any(|s| s.active());
-                if w.needs_engine() && !boosts.contains_key(&key) && !blocked && playing {
-                    match Boost::start(g.root, w.percent.max(100.0) / 100.0, 0.98, keeper.clone()) {
+                for (root, family) in &g.roots {
+                    let id = (key.clone(), *root);
+                    let sounds = g.sessions.iter().any(|s| family.contains(&s.pid) && s.active());
+                    if !w.needs_engine() || boosts.contains_key(&id) || blocked || !sounds {
+                        continue;
+                    }
+                    match Boost::start(*root, w.percent.max(100.0) / 100.0, 0.98, keeper.clone()) {
                         Ok(b) => {
                             errors.remove(&key);
-                            boosts.insert(key.clone(), b);
+                            boosts.insert(id, b);
                         }
                         Err(e) => {
                             errors.insert(key.clone(), (e, Instant::now()));
                         }
                     }
                 }
-                if let Some(b) = boosts.get(&key) {
+                let mine: Vec<&Boost> = boosts.iter().filter(|(k, _)| k.0 == key).map(|x| x.1).collect();
+                for b in &mine {
                     let s = &b.shared;
                     s.set_gain(w.percent.max(100.0) / 100.0);
                     s.set_level(w.level);
                     s.set_quick(w.quick);
                     (0..5).for_each(|i| s.set_eq(i, w.eq[i]));
                 }
-                let b = boosts.get(&key);
                 list.push(App {
-                    peak: b.map_or_else(|| g.sessions.iter().map(Sess::peak).fold(0.0, f32::max), |b| b.shared.stats.peak()),
-                    boosted: b.is_some(),
+                    peak: if mine.is_empty() {
+                        g.sessions.iter().map(Sess::peak).fold(0.0, f32::max)
+                    } else {
+                        mine.iter().map(|b| b.shared.stats.peak()).fold(0.0, f32::max)
+                    },
+                    boosted: !mine.is_empty(),
                     error: errors.get(&key).map(|e| e.0.clone()),
                     name: g.name.clone(),
                     path: g.path.clone(),
-                    root: g.root,
                     playing,
                     heard: heard.contains(&key) || (playing && heard.insert(key.clone())),
                     key,
@@ -230,8 +235,8 @@ impl Board {
 struct Group {
     name: String,
     path: String,
-    root: u32,
-    family: HashSet<u32>,
+    /// The first process of each running copy, with everything it started.
+    roots: HashMap<u32, HashSet<u32>>,
     sessions: Vec<Sess>,
 }
 
@@ -258,10 +263,15 @@ fn group(all: &[Sess], procs: &[Proc], info: &mut HashMap<u32, Option<(String, S
         let g = out.entry(key).or_insert_with(|| Group {
             name: name.clone(),
             path: path.clone(),
-            root: root.pid,
-            family: tree_in(root.pid, procs),
+            roots: HashMap::new(),
             sessions: vec![],
         });
+        // A copy started by another copy through something else is already part of it.
+        if !g.roots.values().any(|f| f.contains(&root.pid)) {
+            let f = tree_in(root.pid, procs);
+            g.roots.retain(|r, _| !f.contains(r));
+            g.roots.insert(root.pid, f);
+        }
         g.sessions.push(s.clone());
     }
     out

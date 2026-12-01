@@ -427,6 +427,9 @@ fn main() {
         say(format!("everything killed at once: next launch {v}, after our repair {}", vol(s.id())));
         kill(s);
     }
+    if on("two") {
+        two(&say);
+    }
     if on("short") {
         soak(60.0, false, 2.0);
     }
@@ -511,6 +514,51 @@ fn soak(secs: f64, busy: bool, gain: f64) {
     println!("  {}", finish(e));
     kill(s);
     let _ = std::io::stdout().flush();
+}
+
+/// The same program opened twice, boosted through the board as the window does it.
+fn two(say: &dyn Fn(String)) {
+    let copy = keep::journal_dir().join("tonecopy.exe");
+    std::fs::copy(me(), &copy).unwrap();
+    let start = || Command::new(&copy).args(["src", "tone", "60"]).spawn().unwrap();
+    let (a, b) = (start(), start());
+    ms(2500);
+    let key = describe(a.id()).unwrap().0.to_lowercase();
+    let board = lo::board::Board::open(None);
+    let b2 = board.clone();
+    let th = std::thread::spawn(move || b2.run());
+    ms(500);
+    board.set(&key, lo::board::Want { percent: 200.0, ..Default::default() });
+    ms(3000);
+    let rows = board.apps.lock().unwrap().iter().filter(|r| r.key == key).count();
+    say(format!("same program twice: {rows} row, volumes {} and {}", vol(a.id()), vol(b.id())));
+    // Each must be heard at twice its level: our own output carries both tones, so let one at a time play.
+    for (x, y) in [(&a, &b), (&b, &a)] {
+        for s in sessions().iter().filter(|s| s.pid == y.id()) {
+            s.set_slider(0.0);
+        }
+        ms(1500);
+        let (amp, snr) = tone(&record(std::process::id(), 2000), 1000.0);
+        say(format!("  {} alone: x{:.3}, {snr:.0} dB clean", x.id(), amp / AMP));
+        for s in sessions().iter().filter(|s| s.pid == y.id()) {
+            s.set_slider(1.0);
+        }
+    }
+    let c = start();
+    ms(3500);
+    say(format!("  a third one opened: {}", vol(c.id())));
+    kill(a);
+    ms(1500);
+    say(format!("  first closed: others at {} and {}", vol(b.id()), vol(c.id())));
+    board.calm();
+    ms(1500);
+    say(format!("  boost taken off: {} and {}", vol(b.id()), vol(c.id())));
+    board.stop.store(true, SeqCst);
+    let _ = th.join();
+    kill(b);
+    kill(c);
+    ms(500);
+    let _ = std::fs::remove_file(copy);
 }
 
 /// Boosts a real program that is already set up to play a quiet 1 kHz tone.
