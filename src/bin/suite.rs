@@ -515,22 +515,53 @@ fn soak(secs: f64, busy: bool, gain: f64) {
 
 /// Boosts a real program that is already set up to play a quiet 1 kHz tone.
 fn app(exe: &str, args: &[String]) {
+    // Programs under our own tools folder are only ever run by us. Anywhere else, touch nothing but our own tree.
+    let name = exe.rsplit('\\').next().unwrap().to_lowercase();
+    let full = exe.to_lowercase();
+    let mine = full.starts_with(r"d:\tools");
+    let family = |pid: u32| -> Vec<u32> {
+        if mine {
+            let mut v: Vec<(u64, u32)> = processes()
+                .iter()
+                .filter(|p| p.exe.to_lowercase() == name && describe(p.pid).is_some_and(|d| d.0.to_lowercase() == full))
+                .filter_map(|p| Some((started(p.pid)?, p.pid)))
+                .collect();
+            v.sort();
+            v.into_iter().map(|x| x.1).collect()
+        } else {
+            lo::engine::follow(pid).map(|p| tree(p).into_iter().collect()).unwrap_or_default()
+        }
+    };
     let open = || {
         let c = Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        ms(8000);
-        let pid = lo::engine::follow(c.id()).unwrap_or(c.id());
-        println!("opened as {} now {pid}; sessions {:?}", c.id(), state(pid));
+        let t = Instant::now();
+        let heard = |v: &[u32]| sessions().iter().any(|s| v.contains(&s.pid) && s.active());
+        while t.elapsed().as_secs() < 60 && !heard(&family(c.id())) {
+            ms(100);
+        }
+        let took = t.elapsed().as_secs_f64();
+        ms(2500);
+        let v = family(c.id());
+        let pid = if mine { v.first().copied().unwrap_or(c.id()) } else { lo::engine::follow(c.id()).unwrap_or(c.id()) };
+        println!("opened as {} now {pid}, sound after {took:.1} s; sessions {:?}", c.id(), state(pid));
         pid
     };
     let close = |pid: u32| {
-        for p in tree(pid) {
-            let _ = Command::new("taskkill").args(["/F", "/PID", &p.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        for _ in 0..3 {
+            for p in family(pid) {
+                let _ = Command::new("taskkill").args(["/F", "/PID", &p.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+            ms(800);
         }
-        ms(2500);
     };
     let mut pid = open();
     let (base, snr) = tone(&record(pid, 2000), 1000.0);
     println!("original {base:.4e}, {snr:.1} dB clean");
+    if snr < 60.0 {
+        close(pid);
+        println!("NOT VALID: the app was not playing a clean tone");
+        return;
+    }
     for g in [2.0, 4.0] {
         let e = eng(pid, g, 45.0);
         ms(4000);
