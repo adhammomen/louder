@@ -2,7 +2,7 @@
 //! The program people start.
 use eframe::egui::{Theme, ViewportBuilder};
 use lo::board::Board;
-use lo::{keep, tray, wasapi, window};
+use lo::{keep, login, tray, wasapi, window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
@@ -22,9 +22,12 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
-    if !tray::only_one() {
+    // Started by Windows at sign-in: no window.
+    let quiet = a.first().is_some_and(|x| x == "quiet");
+    if !tray::only_one(quiet) {
         return Ok(());
     }
+    login::repair();
     wasapi::high_priority();
     if let Ok(me) = std::env::current_exe() {
         let _ = std::process::Command::new(me).args(["watch", &std::process::id().to_string()]).spawn();
@@ -43,11 +46,15 @@ fn main() -> eframe::Result {
             }
         }),
     });
+    if quiet {
+        tray::start_hidden();
+    }
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Louder")
             .with_inner_size([440.0, 560.0])
-            .with_min_inner_size([340.0, 260.0]),
+            .with_min_inner_size([340.0, 260.0])
+            .with_visible(!quiet),
         ..Default::default()
     };
     eframe::run_native(

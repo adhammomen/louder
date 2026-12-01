@@ -276,6 +276,9 @@ impl eframe::App for Win {
 
     /// Closing the window leaves the boosts on, beside the clock. Without an icon there it ends the program.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if crate::tray::stay_hidden() {
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
         if ctx.input(|i| i.viewport().close_requested()) && crate::tray::ready() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             crate::tray::hide();
