@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
     }
     let board = Board::open(Some(keep::journal_dir().join("settings.txt")));
     let b = board.clone();
-    let worker = std::thread::spawn(move || b.run());
+    let worker = wasapi::named("board", move || b.run());
     let (f, e) = (board.clone(), board.clone());
     tray::start(tray::Acts {
         fix: Box::new(move || window::fix(&f)),

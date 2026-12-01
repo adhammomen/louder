@@ -129,16 +129,25 @@ impl Board {
         let n2 = new.clone();
         let mut mixer = Mixer::new(Arc::new(move |_| n2.store(true, SeqCst)));
         let mut groups: HashMap<String, Group> = HashMap::new();
-        let mut full = Instant::now() - Duration::from_secs(1);
-        let (mut slow, mut dirty) = (Instant::now(), None::<Instant>);
+        let mut full = Instant::now() - Duration::from_secs(9);
+        let mut news = Instant::now();
+        let mut dirty = None::<Instant>;
+        let mut round = 0u64;
         while !self.stop.load(SeqCst) {
             let found = new.swap(false, SeqCst);
-            if slow.elapsed() > Duration::from_secs(1) {
+            let seen = !crate::tray::hidden();
+            round += 1;
+            let devices = mixer.changed();
+            if devices {
                 mixer.refresh();
-                slow = Instant::now();
             }
-            // Asking Windows for everything is slow, so most rounds only read the meters.
-            if found || full.elapsed() > Duration::from_millis(700) || (groups.is_empty() && full.elapsed() > Duration::from_millis(200)) {
+            if found || devices {
+                news = Instant::now();
+            }
+            // Asking Windows for everything is slow. It tells us when something new appears, so look often only for a
+            // while after that. Most rounds only read the meters.
+            let rest = if news.elapsed() < Duration::from_secs(3) { 500 } else { 4000 };
+            if found || devices || full.elapsed() > Duration::from_millis(rest) {
                 let all = mixer.sessions();
                 let fixed = sweep(&all);
                 self.repaired.fetch_add(fixed, SeqCst);
@@ -160,7 +169,7 @@ impl Board {
                 let mut w = self.get(&key);
                 // Follow the Windows mixer, unless the user is moving our slider right now.
                 let busy = self.changed.lock().unwrap().get(&key).is_some_and(|t| t.elapsed() < Duration::from_millis(600));
-                if !busy && w.percent <= 100.5 && let Some(s) = g.sessions.first() {
+                if (round % 3 == 0 || found) && !busy && w.percent <= 100.5 && let Some(s) = g.sessions.first() {
                     let p = (s.slider() * 100.0).round();
                     if (p - w.percent).abs() >= 1.0 {
                         w.percent = p;
@@ -200,7 +209,9 @@ impl Board {
                     (0..5).for_each(|i| s.set_eq(i, w.eq[i]));
                 }
                 list.push(App {
-                    peak: if mine.is_empty() {
+                    peak: if mine.is_empty() && (!seen || !playing) {
+                        0.0
+                    } else if mine.is_empty() {
                         g.sessions.iter().map(Sess::peak).fold(0.0, f32::max)
                     } else {
                         mine.iter().map(|b| b.shared.stats.peak()).fold(0.0, f32::max)
@@ -217,7 +228,9 @@ impl Board {
             list.sort_by_key(|a| (!a.heard, a.name.to_lowercase()));
             *self.apps.lock().unwrap() = list;
             let t = Instant::now();
-            while t.elapsed() < Duration::from_millis(if found { 20 } else { 100 })
+            let lively = self.apps.lock().unwrap().iter().any(|a| a.peak > 0.0);
+            let nap = if found { 20 } else if seen && lively { 100 } else { 300 };
+            while t.elapsed() < Duration::from_millis(nap)
                 && !new.load(SeqCst)
                 && self.touched.lock().unwrap().is_empty()
                 && !self.stop.load(SeqCst)

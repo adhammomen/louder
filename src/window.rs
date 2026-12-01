@@ -346,9 +346,16 @@ impl Win {
             let t = if any { "A boosted app plays about 44 ms later." } else { "Nothing is boosted." };
             ui.label(RichText::new(t).font(plain(12.0)).color(c.soft));
         });
-        // Fast enough for the meters, and hardly anything when the window is out of sight.
-        let ms = if ui.input(|i| i.focused) { 66 } else { 250 };
-        ui.ctx().request_repaint_after(Duration::from_millis(ms));
+        // Fast only while a meter moves. Showing the window again paints it by itself.
+        let moving = apps.iter().any(|a| a.peak > 0.0005) || self.peaks.values().any(|p| *p > 0.0005);
+        let ms = match (moving, ui.input(|i| i.focused)) {
+            (true, true) => 100,
+            (true, false) => 200,
+            _ => 500,
+        };
+        if !crate::tray::hidden() {
+            ui.ctx().request_repaint_after(Duration::from_millis(ms));
+        }
     }
 }
 

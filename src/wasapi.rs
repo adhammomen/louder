@@ -1,5 +1,6 @@
 //! Thin helpers over the Windows audio session API.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -437,8 +438,35 @@ impl IAudioSessionNotification_Impl for OnNew_Impl {
     }
 }
 
-/// All devices, watched for new sessions. Call `refresh` now and then to follow devices coming and going.
+/// Sets a flag when a device comes, goes or becomes the default one.
+#[implement(IMMNotificationClient)]
+struct OnDevice(Arc<AtomicBool>);
+impl IMMNotificationClient_Impl for OnDevice_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        self.0.store(true, SeqCst);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        self.0.store(true, SeqCst);
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        self.0.store(true, SeqCst);
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        self.0.store(true, SeqCst);
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &windows::Win32::Foundation::PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// All devices, watched for new sessions. Call `refresh` when `changed` says that devices came or went.
 pub struct Mixer {
+    devices: Option<(IMMDeviceEnumerator, IMMNotificationClient)>,
+    flag: Arc<AtomicBool>,
     devs: HashMap<String, (IAudioSessionManager2, IAudioSessionNotification)>,
     f: Arc<dyn Fn(Sess) + Send + Sync>,
 }
@@ -446,9 +474,16 @@ unsafe impl Send for Mixer {}
 
 impl Mixer {
     pub fn new(f: Arc<dyn Fn(Sess) + Send + Sync>) -> Mixer {
-        let mut m = Mixer { devs: HashMap::new(), f };
+        let flag = Arc::new(AtomicBool::new(false));
+        let n: IMMNotificationClient = OnDevice(flag.clone()).into();
+        let devices = enumerator().ok().filter(|e| unsafe { e.RegisterEndpointNotificationCallback(&n).is_ok() }).map(|e| (e, n));
+        let mut m = Mixer { devices, flag, devs: HashMap::new(), f };
         m.refresh();
         m
+    }
+    /// True once after a device came, went or became the default.
+    pub fn changed(&self) -> bool {
+        self.flag.swap(false, SeqCst)
     }
     pub fn refresh(&mut self) {
         let Ok(eps) = endpoints() else { return };
@@ -482,6 +517,9 @@ impl Drop for Mixer {
     fn drop(&mut self) {
         for (m, n) in self.devs.values() {
             let _ = unsafe { m.UnregisterSessionNotification(n) };
+        }
+        if let Some((e, n)) = &self.devices {
+            let _ = unsafe { e.UnregisterEndpointNotificationCallback(n) };
         }
     }
 }
@@ -662,4 +700,9 @@ pub fn icon(path: &str) -> Option<(usize, usize, Vec<u8>)> {
         }
         Some((w, h, px))
     }
+}
+
+/// A thread with a name, so that a profiler can tell them apart.
+pub fn named(name: &str, f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new().name(name.into()).spawn(f).expect("a thread")
 }

@@ -189,13 +189,13 @@ impl Boost {
             return Err("cannot write the file that puts volumes back after a crash".into());
         }
         let a = sh.clone();
-        let t1 = std::thread::spawn(move || discover(a, mixer, pid, me));
+        let t1 = named("discover", move || discover(a, mixer, pid, me));
         let a = sh.clone();
-        let t2 = std::thread::spawn(move || audio(a, loopback, render, pid, ceil));
+        let t2 = named("audio", move || audio(a, loopback, render, pid, ceil));
         let a = sh.clone();
-        let t3 = std::thread::spawn(move || sentry(a));
+        let t3 = named("sentry", move || sentry(a));
         let (a, t) = (sh.clone(), sh.timing.clone());
-        let t4 = std::thread::spawn(move || phase::keep(t, pid, || a.stop.load(SeqCst)));
+        let t4 = named("phase", move || phase::keep(t, pid, || a.stop.load(SeqCst)));
         Ok(Boost { pid, shared: sh, threads: vec![t1, t2, t3, t4] })
     }
 
@@ -269,12 +269,20 @@ fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) -> bool {
 fn discover(sh: Arc<Shared>, mut mixer: Mixer, pid: u32, me: u32) {
     init();
     let mut last = Instant::now();
+    // Windows tells us about new sessions and devices. For a while after such news look often, because a session is
+    // announced before it plays. Otherwise look rarely: reading the whole list is slow.
+    let mut news = Instant::now();
     while !sh.stop.load(SeqCst) {
         let g = sh.kick.lock().unwrap();
         let (mut g, _) = sh.kicked.wait_timeout_while(g, Duration::from_millis(100), |k| !*k).unwrap();
         let kick = std::mem::take(&mut *g);
         drop(g);
-        let due = last.elapsed() > Duration::from_millis(1000);
+        let devices = mixer.changed();
+        if kick || devices {
+            news = Instant::now();
+        }
+        let rest = if news.elapsed() < Duration::from_secs(3) { 300 } else { 5000 };
+        let due = devices || last.elapsed() > Duration::from_millis(rest);
         if kick || due {
             let m = sh.made.load(SeqCst);
             if due {

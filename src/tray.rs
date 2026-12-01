@@ -22,6 +22,8 @@ const QUIT: usize = 3;
 /// The program's main window, once it exists.
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
+/// The main window is out of sight.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
 static TOLD: AtomicBool = AtomicBool::new(false);
 static REBORN: AtomicU32 = AtomicU32::new(0);
 static ACTS: OnceLock<Acts> = OnceLock::new();
@@ -84,8 +86,13 @@ pub fn ready() -> bool {
     TRAY.load(SeqCst) != 0
 }
 
+pub fn hidden() -> bool {
+    HIDDEN.load(SeqCst)
+}
+
 /// Hides the main window. The first time, says where it went.
 pub fn hide() {
+    HIDDEN.store(true, SeqCst);
     unsafe {
         let _ = ShowWindow(HWND(MAIN.load(SeqCst) as _), SW_HIDE);
     }
@@ -97,6 +104,7 @@ pub fn hide() {
 pub fn show() {
     unsafe {
         let h = HWND(MAIN.load(SeqCst) as _);
+        HIDDEN.store(false, SeqCst);
         if !h.is_invalid() {
             let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(h);
