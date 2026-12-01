@@ -71,6 +71,8 @@ pub struct Board {
     touched: Mutex<HashSet<String>>,
     changed: Mutex<HashMap<String, Instant>>,
     pub stop: AtomicBool,
+    /// Every volume has been given back.
+    pub ended: AtomicBool,
     pub repaired: std::sync::atomic::AtomicUsize,
     file: Option<PathBuf>,
 }
@@ -229,6 +231,7 @@ impl Board {
         drop(boosts);
         keeper.put_back(|_| true);
         self.store();
+        self.ended.store(true, SeqCst);
     }
 }
 

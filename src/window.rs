@@ -195,6 +195,17 @@ impl Win {
     }
 }
 
+/// Takes off every boost and repairs what is stuck.
+pub fn fix(board: &Board) -> usize {
+    board.calm();
+    // On a thread of its own: the window's thread belongs to another kind of COM.
+    let t = std::thread::spawn(|| {
+        wasapi::init();
+        keep::sweep(&wasapi::sessions())
+    });
+    t.join().unwrap_or(0)
+}
+
 /// The volume bar. Drag, click, scroll, arrow keys; double-click goes back to 100%.
 fn slider(ui: &mut Ui, name: &str, v: &mut f32, peak: f32, c: Pal) {
     let (r, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click_and_drag());
@@ -264,11 +275,20 @@ impl eframe::App for Win {
         self.show(ui);
     }
 
+    /// Closing the window leaves the boosts on, beside the clock. Without an icon there it ends the program.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && crate::tray::ready() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            crate::tray::hide();
+        }
+    }
+
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.board.stop.store(true, SeqCst);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        crate::tray::stop();
     }
 }
 
@@ -285,13 +305,7 @@ impl Win {
                     let t = RichText::new("Fix my sound").font(plain(12.0)).color(c.soft);
                     let b = ui.add(Button::new(t).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, c.line)).corner_radius(6));
                     if b.on_hover_text("Takes off every boost and repairs stuck volumes").clicked() {
-                        self.board.calm();
-                        // On a thread of its own: the window's thread belongs to another kind of COM.
-                        let t = std::thread::spawn(|| {
-                            wasapi::init();
-                            keep::sweep(&wasapi::sessions())
-                        });
-                        let n = t.join().unwrap_or(0);
+                        let n = fix(&self.board);
                         let t = if n > 0 { format!("Repaired {n}. ") } else { String::new() };
                         self.note = Some((format!("{t}Every boost is off."), now));
                     }

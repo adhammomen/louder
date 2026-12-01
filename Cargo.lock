@@ -947,6 +947,7 @@ dependencies = [
  "accesskit",
  "eframe",
  "egui_kittest",
+ "raw-window-handle",
  "windows",
  "windows-core",
 ]
