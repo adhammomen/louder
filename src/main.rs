@@ -27,11 +27,11 @@ fn main() {
             while t.elapsed().as_secs_f64() < secs && !b.shared.gone.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
                 if t.elapsed().as_secs_f64() > report {
-                    println!("t={report:.0}s {} cpu {:.2}%", b.shared.stats, 100.0 * wasapi::cpu_seconds() / t.elapsed().as_secs_f64());
+                    println!("t={report:.0}s {} phase {:?} swaps {} cpu {:.2}%", b.shared.stats, b.shared.timing.phase(), b.shared.timing.swaps.load(std::sync::atomic::Ordering::Relaxed), 100.0 * wasapi::cpu_seconds() / t.elapsed().as_secs_f64());
                     report += 300.0;
                 }
             }
-            println!("end: {} cpu {:.2}%", b.shared.stats, 100.0 * wasapi::cpu_seconds() / t.elapsed().as_secs_f64());
+            println!("end: {} phase {:?} swaps {} cpu {:.2}%", b.shared.stats, b.shared.timing.phase(), b.shared.timing.swaps.load(std::sync::atomic::Ordering::Relaxed), 100.0 * wasapi::cpu_seconds() / t.elapsed().as_secs_f64());
             b.stop();
         }
         Some("watch") => keep::watchdog(num(1, 0.0) as u32),

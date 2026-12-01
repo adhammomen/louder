@@ -55,6 +55,34 @@ fn source(kind: &str, secs: f64, two: bool) {
     }
 }
 
+/// Records everything that goes to the default device.
+fn record_device(t: u64) -> Vec<f32> {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let c: IAudioClient = default_endpoint().unwrap().1.Activate(CLSCTX_ALL, None).unwrap();
+        let f = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: 48000, nAvgBytesPerSec: 384000, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+        let fl = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+        c.Initialize(AUDCLNT_SHAREMODE_SHARED, fl, 10_000_000, 0, &f, None).unwrap();
+        let cap: IAudioCaptureClient = c.GetService().unwrap();
+        c.Start().unwrap();
+        let (begin, mut out) = (Instant::now(), vec![]);
+        while begin.elapsed() < Duration::from_millis(t) {
+            ms(5);
+            while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                let (mut p, mut n, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
+                cap.GetBuffer(&mut p, &mut n, &mut fl, None, None).unwrap();
+                if fl & 2 != 0 || p.is_null() {
+                    out.resize(out.len() + n as usize, 0.0);
+                } else {
+                    out.extend(std::slice::from_raw_parts(p as *const [f32; 2], n as usize).iter().map(|v| v[0]));
+                }
+                cap.ReleaseBuffer(n).unwrap();
+            }
+        }
+        out
+    }
+}
+
 /// Records what a process plays.
 struct Rec {
     stop: Arc<AtomicBool>,
@@ -284,31 +312,31 @@ fn main() {
         }
     }
     if on("delay") {
-        let s = src("noise", 40.0, false);
-        let e = eng(s.id(), 2.0, 24.0);
-        ms(6000);
-        for _ in 0..5 {
-            let (ro, ra) = (Rec::new(e.id()), Rec::new(s.id()));
-            ms(1800);
-            let ((qo, o), (qa, l)) = (ro.end(), ra.end());
-            let off = ((qa as f64 - qo as f64) * 0.0048).round() as i64;
-            let best = (-2400i64..9600)
-                .map(|lag| {
-                    let v: f64 = (0..24000)
-                        .step_by(3)
-                        .map(|i| {
-                            let j = 12000 + lag + off + i;
-                            if j < 0 || j as usize >= o.len() { 0.0 } else { l[12000 + i as usize] as f64 * o[j as usize] as f64 }
-                        })
-                        .sum();
-                    (v.abs(), lag)
-                })
-                .fold((0.0, 0), |m, x| if x.0 > m.0 { x } else { m });
-            say(format!("added delay {:.1} ms", best.1 as f64 / 48.0));
+        // Measured in what goes to the speakers: the app's faint original and the engine's copy are both in there. A tap
+        // on one process is useless for this, it can be a whole period off. Boosting by a tenth keeps the engine from
+        // drowning the app, and the delay does not depend on the gain.
+        let (mut all, mut what) = (vec![], String::new());
+        for _ in 0..16 {
+            let s = src("noise", 20.0, false);
+            let e = eng(s.id(), 0.1, 8.0);
+            ms(3500);
+            for _ in 0..1 {
+                let x = record_device(2200);
+                let x: Vec<f32> = x[9600..].to_vec();
+                let best = (240usize..6000)
+                    .map(|lag| {
+                        let v: f64 = (0..x.len() - 6000).map(|i| x[i] as f64 * x[i + lag] as f64).sum();
+                        (v, lag)
+                    })
+                    .fold((0.0, 0), |m, x| if x.0 > m.0 { x } else { m });
+                all.push(best.1 as f64 / 48.0);
+            }
+            what = finish(e);
+            kill(s);
+            ms(400);
         }
-        say(finish(e));
-        kill(s);
-        ms(600);
+        say(format!("added delay at each of 16 starts: {}", all.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" ")));
+        say(what);
     }
     if on("kill") {
         let mut worst = 0;

@@ -243,6 +243,44 @@ fn float_stereo() -> WAVEFORMATEX {
     }
 }
 
+/// Opens the tap on one process tree.
+pub fn process_client(pid: u32) -> Result<IAudioClient> {
+    unsafe {
+        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // A PROPVARIANT holding a blob, written by hand: the typed one would try to free our memory.
+        let mut pv = [0u64; 3];
+        pv[0] = 65; // VT_BLOB
+        pv[1] = size_of_val(&params) as u64;
+        pv[2] = &params as *const _ as u64;
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let h: IActivateAudioInterfaceCompletionHandler = Done(done.clone()).into();
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(pv.as_ptr() as *const PROPVARIANT),
+            &h,
+        )?;
+        let g = done.1.wait_timeout_while(done.0.lock().unwrap(), Duration::from_secs(5), |d| !*d).unwrap();
+        if !*g.0 {
+            return Err(Error::from(E_FAIL));
+        }
+        drop(g);
+        let mut hr = HRESULT(0);
+        let mut unk = None;
+        op.GetActivateResult(&mut hr, &mut unk)?;
+        hr.ok()?;
+        unk.ok_or(Error::from(E_POINTER))?.cast()
+    }
+}
+
 /// Everything one process tree plays, as 48 kHz stereo float.
 pub struct Loopback {
     client: IAudioClient,
@@ -254,38 +292,7 @@ unsafe impl Send for Loopback {}
 impl Loopback {
     pub fn new(pid: u32) -> Result<Loopback> {
         unsafe {
-            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
-                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                        TargetProcessId: pid,
-                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                    },
-                },
-            };
-            // A PROPVARIANT holding a blob, written by hand: the typed one would try to free our memory.
-            let mut pv = [0u64; 3];
-            pv[0] = 65; // VT_BLOB
-            pv[1] = size_of_val(&params) as u64;
-            pv[2] = &params as *const _ as u64;
-            let done = Arc::new((Mutex::new(false), Condvar::new()));
-            let h: IActivateAudioInterfaceCompletionHandler = Done(done.clone()).into();
-            let op = ActivateAudioInterfaceAsync(
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                &IAudioClient::IID,
-                Some(pv.as_ptr() as *const PROPVARIANT),
-                &h,
-            )?;
-            let g = done.1.wait_timeout_while(done.0.lock().unwrap(), Duration::from_secs(5), |d| !*d).unwrap();
-            if !*g.0 {
-                return Err(Error::from(E_FAIL));
-            }
-            drop(g);
-            let mut hr = HRESULT(0);
-            let mut unk = None;
-            op.GetActivateResult(&mut hr, &mut unk)?;
-            hr.ok()?;
-            let client: IAudioClient = unk.ok_or(Error::from(E_POINTER))?.cast()?;
+            let client = process_client(pid)?;
             let f = float_stereo();
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -347,6 +354,10 @@ unsafe impl Send for Render {}
 impl Render {
     /// Opens the device with this identifier, or the default one.
     pub fn new(want: Option<&str>, session: Option<&GUID>) -> Result<Render> {
+        Self::timed(want, session, None)
+    }
+    /// The same, with an event fired at every tick of the mixer. The event must outlive this.
+    pub fn timed(want: Option<&str>, session: Option<&GUID>, tick: Option<&Event>) -> Result<Render> {
         unsafe {
             let found = want.and_then(|w| endpoints().ok()?.into_iter().find(|e| e.0 == w));
             let (endpoint, d) = match found {
@@ -360,6 +371,7 @@ impl Render {
             let f = float_stereo();
             let flags =
                 if native { 0 } else { AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY };
+            let flags = flags | if tick.is_some() { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
             let r = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
@@ -370,6 +382,9 @@ impl Render {
             );
             CoTaskMemFree(Some(mix as _));
             r?;
+            if let Some(t) = tick {
+                client.SetEventHandle(t.0)?;
+            }
             let size = client.GetBufferSize()?;
             let rc = client.GetService()?;
             Ok(Render { client, rc, size, endpoint, native })
@@ -514,6 +529,40 @@ impl Drop for Wait {
 pub fn high_priority() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
+}
+/// An automatic-reset event.
+pub struct Event(pub HANDLE);
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+impl Event {
+    pub fn new() -> Event {
+        unsafe { Event(CreateEventW(None, false, false, None).unwrap_or_default()) }
+    }
+    pub fn wait(&self, ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+impl Default for Event {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+/// Waits for either. 0 or 1 says which, 2 that neither came.
+pub fn wait_two(a: &Event, b: HANDLE, ms: u32) -> u32 {
+    unsafe { WaitForMultipleObjects(&[a.0, b], false, ms).0.min(2) }
+}
+
+pub fn calm_thread() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
 }
 pub fn urgent_thread() {

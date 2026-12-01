@@ -17,12 +17,11 @@ pub struct Want {
     pub percent: f32,
     pub level: f32,
     pub eq: [f32; 5],
-    pub quick: bool,
 }
 
 impl Default for Want {
     fn default() -> Self {
-        Want { percent: 100.0, level: 0.0, eq: [0.0; 5], quick: false }
+        Want { percent: 100.0, level: 0.0, eq: [0.0; 5] }
     }
 }
 
@@ -33,18 +32,17 @@ impl Want {
     }
     fn line(&self) -> String {
         let e: Vec<String> = self.eq.iter().map(|v| v.to_string()).collect();
-        format!("{} {} {} {}", self.percent, self.level, self.quick as u8, e.join(" "))
+        format!("{} {} {}", self.percent, self.level, e.join(" "))
     }
     fn parse(s: &str) -> Option<Want> {
         let v: Vec<f32> = s.split(' ').map(|x| x.parse().ok().filter(|f: &f32| f.is_finite())).collect::<Option<_>>()?;
-        if v.len() != 8 {
+        if v.len() != 7 {
             return None;
         }
         Some(Want {
             percent: v[0].clamp(0.0, MAX),
             level: v[1].clamp(0.0, 1.0),
-            quick: v[2] > 0.5,
-            eq: std::array::from_fn(|i| v[3 + i].clamp(-12.0, 12.0)),
+            eq: std::array::from_fn(|i| v[2 + i].clamp(-12.0, 12.0)),
         })
     }
 }
@@ -101,7 +99,7 @@ impl Board {
     pub fn calm(&self) {
         let keys: Vec<(String, Want)> = self.want.lock().unwrap().iter().map(|(k, w)| (k.clone(), *w)).collect();
         for (k, w) in keys {
-            if w.needs_engine() || w.quick {
+            if w.needs_engine() {
                 self.set(&k, Want { percent: w.percent.min(100.0), ..Default::default() });
             }
         }
@@ -199,7 +197,6 @@ impl Board {
                     let s = &b.shared;
                     s.set_gain(w.percent.max(100.0) / 100.0);
                     s.set_level(w.level);
-                    s.set_quick(w.quick);
                     (0..5).for_each(|i| s.set_eq(i, w.eq[i]));
                 }
                 list.push(App {
@@ -286,11 +283,11 @@ mod tests {
 
     #[test]
     fn wants_survive_saving() {
-        let w = Want { percent: 250.0, level: 0.5, eq: [1.0, -2.5, 0.0, 3.0, -12.0], quick: true };
+        let w = Want { percent: 250.0, level: 0.5, eq: [1.0, -2.5, 0.0, 3.0, -12.0] };
         assert_eq!(Want::parse(&w.line()), Some(w));
         assert_eq!(Want::parse("nonsense"), None);
-        assert_eq!(Want::parse("NaN 0 0 0 0 0 0 0"), None);
-        assert_eq!(Want::parse("99999 7 0 50 0 0 0 0").unwrap().percent, MAX);
+        assert_eq!(Want::parse("NaN 0 0 0 0 0 0"), None);
+        assert_eq!(Want::parse("99999 7 50 0 0 0 0").unwrap().percent, MAX);
     }
 
     #[test]

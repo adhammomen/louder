@@ -3,6 +3,7 @@ pub mod board;
 pub mod dsp;
 pub mod engine;
 pub mod keep;
+pub mod phase;
 pub mod wasapi;
 pub mod tone;
 pub mod tray;

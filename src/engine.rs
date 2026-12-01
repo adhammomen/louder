@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use crate::dsp::*;
 use crate::keep::*;
+use crate::phase::{self, Timing};
 use crate::tone::*;
 use crate::wasapi::*;
 
-/// Queue we steer for, in frames, measured just before each write: one device period plus a margin.
-const SMOOTH: f64 = 540.0;
-/// Ten milliseconds less delay. Depends on luck with the sound card's rhythm, so the first fault switches to SMOOTH.
-const QUICK: f64 = 180.0;
+/// Milliseconds to spare before the mixer needs our next block. Every fault adds to it, quiet minutes take it back.
+const SLACK: f64 = 5.0;
+const SLACK_MAX: f64 = 17.0;
 const PERIOD: f64 = 480.0;
 const LOOK: usize = 72;
 
@@ -24,6 +24,7 @@ pub struct Stats {
     pub gaps: AtomicU64,
     pub mutes: AtomicU64,
     pub reopens: AtomicU64,
+    slack: AtomicU64,
     /// Largest delay between two wake-ups, in microseconds.
     pub late: AtomicU64,
     queue: AtomicU64,
@@ -51,7 +52,7 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "blocks {} underruns {} trims {} gaps {} mutes {} reopens {} queue {:.1} ms drift {:+.1} ppm late {:.1} ms age {:.1} ms peak {:.4}",
+            "blocks {} underruns {} trims {} gaps {} mutes {} reopens {} queue {:.1} ms slack {:.1} ms drift {:+.1} ppm late {:.1} ms age {:.1} ms peak {:.4}",
             self.blocks.load(Relaxed),
             self.underruns.load(Relaxed),
             self.trims.load(Relaxed),
@@ -59,6 +60,7 @@ impl std::fmt::Display for Stats {
             self.mutes.load(Relaxed),
             self.reopens.load(Relaxed),
             self.queue_ms(),
+            f64::from_bits(self.slack.load(Relaxed)),
             self.ppm(),
             self.late.load(Relaxed) as f64 / 1000.0,
             self.age_ms(),
@@ -74,7 +76,7 @@ pub struct Shared {
     gain: AtomicU32,
     level: AtomicU32,
     eq: [AtomicU32; 5],
-    quick: AtomicBool,
+    pub timing: Arc<Timing>,
     pub stats: Stats,
     pub keeper: Arc<Keeper>,
     /// The app's processes. One keeper serves several boosts, so this says which sessions are ours.
@@ -104,9 +106,6 @@ impl Shared {
     }
     pub fn set_eq(&self, band: usize, db: f32) {
         self.eq[band].store(db.to_bits(), Relaxed);
-    }
-    pub fn set_quick(&self, q: bool) {
-        self.quick.store(q, Relaxed);
     }
     /// Gives this app's volumes back.
     fn give_back(&self) {
@@ -145,7 +144,7 @@ impl Boost {
             gain: AtomicU32::new(gain.to_bits()),
             level: AtomicU32::new(0),
             eq: Default::default(),
-            quick: AtomicBool::new(std::env::var_os("LO_QUICK").is_some()),
+            timing: Arc::new(Timing::new()),
             stats: Stats::default(),
             keeper,
             family: Mutex::new(tree(pid)),
@@ -174,24 +173,30 @@ impl Boost {
                 s.set_channels(&vec![ATT; n]);
             }
         }));
-        let loopback = Loopback::new(pid).map_err(|e| format!("cannot listen to the app: {e}"))?;
+        // The sound device first: its ticks tell when to open the tap. Nothing is turned down yet.
+        let on = {
+            let f = sh.family.lock().unwrap().clone();
+            mixer.sessions().into_iter().find(|s| f.contains(&s.pid) && s.active()).map(|s| s.endpoint)
+        };
+        *sh.endpoint.lock().unwrap() = on.clone();
+        let render = Render::timed(on.as_deref(), None, Some(&sh.timing.tick)).map_err(|e| format!("cannot open the sound device: {e}"))?;
+        render.start().map_err(|e| format!("cannot start the sound device: {e}"))?;
+        let (loopback, phase) = phase::open(pid, &sh.timing, 10).map_err(|e| format!("cannot listen to the app: {e}"))?;
+        sh.timing.set_phase(phase);
         if !adopt(&sh, &mixer, pid, me) {
             sh.stop.store(true, SeqCst);
             sh.give_back();
             return Err("cannot write the file that puts volumes back after a crash".into());
         }
-        let want = sh.endpoint.lock().unwrap().clone();
-        let render = Render::new(want.as_deref(), None).map_err(|e| {
-            sh.give_back();
-            format!("cannot open the sound device: {e}")
-        })?;
         let a = sh.clone();
         let t1 = std::thread::spawn(move || discover(a, mixer, pid, me));
         let a = sh.clone();
         let t2 = std::thread::spawn(move || audio(a, loopback, render, pid, ceil));
         let a = sh.clone();
         let t3 = std::thread::spawn(move || sentry(a));
-        Ok(Boost { pid, shared: sh, threads: vec![t1, t2, t3] })
+        let (a, t) = (sh.clone(), sh.timing.clone());
+        let t4 = std::thread::spawn(move || phase::keep(t, pid, || a.stop.load(SeqCst)));
+        Ok(Boost { pid, shared: sh, threads: vec![t1, t2, t3, t4] })
     }
 
     pub fn stop(mut self) {
@@ -297,7 +302,7 @@ fn sentry(sh: Arc<Shared>) {
     }
 }
 
-fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
+fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
     init();
     pro_audio();
     let st = &sh.stats;
@@ -311,14 +316,16 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
     let mut rev = sh.endpoint_rev.load(SeqCst);
     let mut hold = 4800u32;
     let mut open = 0.0f32;
-    let mut quick = sh.quick.load(Relaxed);
-    let mut base = if quick { QUICK } else { SMOOTH };
-    let mut spoiled = false;
-    let mut expect: Option<u32> = None;
+    let time = sh.timing.clone();
+    let mut slack = SLACK;
+    let mut calm = Instant::now();
+    // Samples the tap has delivered so far.
+    let mut pos = 0i64;
+    let mut spare: Vec<[f32; 2]> = Vec::with_capacity(9600);
     let mut eq = Eq::default();
     let mut level = Level::default();
-    let mut target = base;
-    let (mut qavg, mut aavg) = (base, 0.0f64);
+    let mut target = phase::queue(time.phase(), slack);
+    let (mut qavg, mut aavg) = (target, 0.0f64);
     let mut g_now = sh.gain();
     let mut min_pad = u32::MAX;
     let mut trim_at = Instant::now() + Duration::from_secs(1);
@@ -333,11 +340,12 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
     while let Ok(Some(_)) = lb.read(&mut inb) {
         inb.clear();
     }
-    let _ = out.silence((base + PERIOD) as u32);
-    let _ = out.start();
+    let _ = out.silence((target + PERIOD) as u32);
 
     while !sh.stop.load(SeqCst) {
         lb.wait(20);
+        let came = now();
+        let mut first = true;
         let gap = woke.elapsed();
         woke = Instant::now();
         let warm = begin.elapsed() > Duration::from_secs(1);
@@ -353,9 +361,12 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
         if r != rev || dead {
             let want = sh.endpoint.lock().unwrap().clone();
             if dead || want.as_deref() != Some(&out.endpoint) {
-                match Render::new(want.as_deref(), None) {
+                match Render::timed(want.as_deref(), None, Some(&time.tick)) {
                     Ok(o) => {
                         out = o;
+                        // Another device ticks at another moment.
+                        time.set_phase(None);
+                        target = phase::queue(None, slack);
                         let _ = out.silence((target + PERIOD) as u32);
                         let _ = out.start();
                         pilot.reset();
@@ -373,6 +384,39 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
                 Ok(Some(x)) => x,
                 _ => break,
             };
+            if first {
+                time.arrived(came);
+                first = false;
+            }
+            time.note(pos, &inb);
+            let a0 = pos;
+            pos += inb.len() as i64;
+            // A better timed tap is ready: fade over to it on exactly the same samples.
+            if let Ok(mut slot) = time.next.try_lock()
+                && let Some(mut nx) = slot.take()
+            {
+                spare.clear();
+                while let Ok(Some(_)) = nx.tap.read(&mut spare) {}
+                nx.have.extend(spare.iter());
+                let skip = a0 - nx.at;
+                let n = inb.len();
+                if skip >= 0 && nx.have.len() >= skip as usize + n {
+                    for (i, v) in inb.iter_mut().enumerate() {
+                        let (w, o) = ((i + 1) as f32 / n as f32, nx.have[skip as usize + i]);
+                        *v = [v[0] + (o[0] - v[0]) * w, v[1] + (o[1] - v[1]) * w];
+                    }
+                    inb.extend(nx.have.iter().skip(skip as usize + n));
+                    pos = a0 + inb.len() as i64;
+                    time.set_phase(Some(nx.phase));
+                    time.swaps.fetch_add(1, Relaxed);
+                    let old = std::mem::replace(&mut lb, nx.tap);
+                    if let Ok(mut o) = time.old.try_lock() {
+                        *o = Some(old);
+                    }
+                } else {
+                    *slot = Some(nx);
+                }
+            }
             let k = inb.len();
             let age = now().saturating_sub(q) as f64 / 1e4;
             if trace {
@@ -449,25 +493,16 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
                 qavg += (pad as f64 - qavg) * 0.005;
                 min_pad = min_pad.min(pad);
             }
-            // Changed by the user, or given up on after a fault.
-            if sh.quick.load(Relaxed) != quick {
-                quick = !quick;
-                spoiled = false;
-                base = if quick { QUICK } else { SMOOTH };
-                target = base;
-            }
-            // The card found less than one period waiting: it plays silence and leaves what is there.
-            let starved = warm && expect.is_some_and(|e| pad as f64 > e as f64 + 240.0);
-            if starved && quick && !spoiled {
-                spoiled = true;
-                base = SMOOTH;
-                target = SMOOTH;
-                st.underruns.fetch_add(1, Relaxed);
+            target = phase::queue(time.phase(), slack);
+            if calm.elapsed() > Duration::from_secs(120) {
+                calm = Instant::now();
+                slack = (slack - 1.0).max(SLACK);
             }
             if pad == 0 {
                 if warm {
                     st.underruns.fetch_add(1, Relaxed);
-                    target = (target + 120.0).min(base + 480.0);
+                    slack = (slack + 2.5).min(SLACK_MAX);
+                    calm = Instant::now();
                 }
                 let _ = out.silence(target as u32);
                 pilot.reset();
@@ -495,7 +530,12 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
             // A long stall can leave a surplus that steering would take minutes to remove: cut it once, cross-faded.
             let mut off = 0;
             if n > 0 && Instant::now() > trim_at {
-                if min_pad != u32::MAX && min_pad as f64 > target + 720.0 && n > 384 {
+                if min_pad != u32::MAX && min_pad as f64 > target + 400.0 && n > 384 {
+                    // The mixer once found less than a block and played silence instead.
+                    if warm && begin.elapsed().as_secs() > 4 {
+                        slack = (slack + 1.0).min(SLACK_MAX);
+                        calm = Instant::now();
+                    }
                     let cut = ((min_pad as f64 - target) as usize).min(n - 192);
                     off = cut;
                     for i in 0..96 {
@@ -514,7 +554,7 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
             if pad as usize + (n - off) <= out.size as usize && out.write(&buf[off..n]).is_err() {
                 dead = true;
             }
-            expect = Some(pad.max(1));
+            st.slack.store(slack.to_bits(), Relaxed);
             st.queue.store(qavg.to_bits(), Relaxed);
             st.ppm.store(pilot.ppm.to_bits(), Relaxed);
             st.age.store(aavg.to_bits(), Relaxed);

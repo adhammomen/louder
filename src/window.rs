@@ -166,7 +166,6 @@ impl Win {
                 if lev != (w.level > 0.01) {
                     w.level = if lev { 1.0 } else { 0.0 };
                 }
-                ui.checkbox(&mut w.quick, RichText::new("Shorter delay (may click)").font(plain(13.0)).color(c.text));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (i, name) in ["Bass", "Low", "Mid", "High", "Air"].iter().enumerate() {
@@ -344,7 +343,7 @@ impl Win {
             );
             ui.add_space(4.0);
             let any = apps.iter().any(|a| a.boosted);
-            let t = if any { "A boosted app plays about 55 ms later." } else { "Nothing is boosted." };
+            let t = if any { "A boosted app plays about 44 ms later." } else { "Nothing is boosted." };
             ui.label(RichText::new(t).font(plain(12.0)).color(c.soft));
         });
         // Fast enough for the meters, and hardly anything when the window is out of sight.
