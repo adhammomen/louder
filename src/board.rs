@@ -217,7 +217,10 @@ impl Board {
                         mine.iter().map(|b| b.shared.stats.peak()).fold(0.0, f32::max)
                     },
                     boosted: !mine.is_empty(),
-                    error: errors.get(&key).map(|e| e.0.clone()),
+                    error: errors
+                        .get(&key)
+                        .map(|e| e.0.clone())
+                        .or_else(|| mine.iter().any(|b| b.shared.deaf()).then(|| crate::engine::CALL.into())),
                     name: g.name.clone(),
                     path: g.path.clone(),
                     playing,

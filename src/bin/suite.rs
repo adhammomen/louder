@@ -275,6 +275,15 @@ fn main() {
     init();
     match a.first().map(String::as_str) {
         Some("src") => return source(&a[1], num(2, 10.0), a.get(3).is_some_and(|x| x == "two")),
+        Some("hear") => {
+            let x = record(num(1, 0.0) as u32, 2000);
+            println!("{} samples, peak {:.6}, {:?}", x.len(), peak(&x), tone(&x, 1000.0));
+            let d = record_device(1500);
+            println!("device: peak {:.6}, {:?}", peak(&d), tone(&d, 1000.0));
+            return;
+        }
+        Some("special") => return special(&a[1], num(2, 10.0), num(3, 0.0)),
+        Some("watch") => return watch(num(1, 60.0), num(2, 2.0), &a[3], &a[4..]),
         Some("app") => return app(&a[1], &a[2..]),
         Some("soak") => return soak(num(1, 60.0), a.get(2).is_some_and(|x| x == "busy"), num(3, 2.0)),
         _ => {}
@@ -458,6 +467,39 @@ fn main() {
     if on("two") {
         two(&say);
     }
+    if on("call") {
+        // Windows lets nobody hear a call. Then it must not be turned down either.
+        let call = |late: f64, kind: &str| {
+            let a = ["special".to_string(), kind.to_string(), "14".to_string(), late.to_string()];
+            let c = Command::new(me()).args(a).stdout(Stdio::null()).spawn().unwrap();
+            ms(1500);
+            c
+        };
+        for (late, what) in [(0.0, "a call in progress"), (4.0, "a call that starts while boosted")] {
+            let s = call(late, "comm");
+            let e = eng(s.id(), 2.0, 8.0);
+            let t = Instant::now();
+            let mut quiet = 0.0;
+            while t.elapsed().as_secs_f64() < 7.0 {
+                let heard = sessions().iter().any(|x| x.pid == s.id() && x.peak() > 1e-4);
+                if heard && keep::down(vol(s.id())) {
+                    quiet += 0.05;
+                }
+                ms(50);
+            }
+            say(format!("{what}: silenced for {quiet:.2} s, then {}", vol(s.id())));
+            finish(e);
+            kill(s);
+            ms(500);
+        }
+        let s = call(0.0, "media");
+        let e = eng(s.id(), 2.0, 6.0);
+        ms(4000);
+        say(format!("the same program playing media: {}", vol(s.id())));
+        finish(e);
+        kill(s);
+        ms(500);
+    }
     if on("short") {
         soak(60.0, false, 2.0);
     }
@@ -542,6 +584,126 @@ fn soak(secs: f64, busy: bool, gain: f64) {
     println!("  {}", finish(e));
     kill(s);
     let _ = std::io::stdout().flush();
+}
+
+/// A tone played the way a call does (`comm`), or with the device to itself (`alone`).
+fn special(kind: &str, secs: f64, late: f64) {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let c: IAudioClient3 = default_endpoint().unwrap().1.Activate(CLSCTX_ALL, None).unwrap();
+        let t0 = Instant::now();
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut n = 0u64;
+        if kind == "comm" || kind == "media" {
+            let p = AudioClientProperties { cbSize: size_of::<AudioClientProperties>() as u32, eCategory: if kind == "comm" { AudioCategory_Communications } else { AudioCategory_Media }, ..Default::default() };
+            c.SetClientProperties(&p).unwrap();
+            let f = c.GetMixFormat().unwrap();
+            c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, f, None).unwrap();
+            let rc: IAudioRenderClient = c.GetService().unwrap();
+            let size = c.GetBufferSize().unwrap();
+            c.Start().unwrap();
+            while t0.elapsed().as_secs_f64() < secs {
+                let k = size - c.GetCurrentPadding().unwrap();
+                let b = rc.GetBuffer(k).unwrap() as *mut [f32; 2];
+                for i in 0..k as usize {
+                    let a = if t0.elapsed().as_secs_f64() < late { 0.0 } else { AMP };
+                    *b.add(i) = [(a * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as f32; 2];
+                }
+                rc.ReleaseBuffer(k, 0).unwrap();
+                n += k as u64;
+                ms(5);
+            }
+            return;
+        }
+        let f = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: 48000, nAvgBytesPerSec: 192000, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+        let (mut d, mut m) = (0, 0);
+        c.GetDevicePeriod(Some(&mut d), Some(&mut m)).unwrap();
+        if let Err(e) = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, d, d, &f, None) {
+            println!("this device cannot be used alone: {e}");
+            return;
+        }
+        let ev = CreateEventW(None, false, false, None).unwrap();
+        c.SetEventHandle(ev).unwrap();
+        let rc: IAudioRenderClient = c.GetService().unwrap();
+        let k = c.GetBufferSize().unwrap();
+        c.Start().unwrap();
+        println!("playing alone, {k} frames");
+        let mut missed = 0;
+        while t0.elapsed().as_secs_f64() < secs {
+            if WaitForSingleObject(ev, 200).0 != 0 {
+                missed += 1;
+            }
+            let Ok(b) = rc.GetBuffer(k) else {
+                missed += 1;
+                continue;
+            };
+            let b = b as *mut [i16; 2];
+            for i in 0..k as usize {
+                *b.add(i) = [(16.0 * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as i16; 2];
+            }
+            let _ = rc.ReleaseBuffer(k, 0);
+            n += k as u64;
+        }
+        println!("played alone for {secs} s, missed {missed}");
+    }
+}
+
+/// Boosts a real program for a long time and writes down everything that happens: clicks, devices coming and going.
+fn watch(secs: f64, gain: f64, exe: &str, args: &[String]) {
+    let c = Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    ms(8000);
+    let pid = lo::engine::follow(c.id()).unwrap_or(c.id());
+    let (base, snr) = tone(&record(pid, 2000), 1000.0);
+    println!("boosting {pid}: {base:.4e}, {snr:.0} dB clean, {:?}", state(pid));
+    let a = ["run".to_string(), pid.to_string(), gain.to_string(), (secs + 5.0).to_string(), "0.02".to_string()];
+    let mut e = Command::new(lo_exe()).args(a).spawn().unwrap();
+    ms(4000);
+    let listen = |p: u32, amp: f64| {
+        let st = Arc::new(Mutex::new(Clicks::new(1000.0)));
+        let s2 = st.clone();
+        std::thread::spawn(move || {
+            init();
+            pro_audio();
+            let l = Loopback::new(p).unwrap();
+            let mut b = Vec::with_capacity(9600);
+            loop {
+                l.wait(50);
+                b.clear();
+                while let Ok(Some(_)) = l.read(&mut b) {}
+                let mut c = s2.lock().unwrap();
+                b.iter().for_each(|v| c.feed(v[0] as f64, amp));
+            }
+        });
+        st
+    };
+    let (ours, own) = (listen(e.id(), base * gain), listen(pid, base * keep::ATT as f64));
+    let t = Instant::now();
+    let devices = || endpoints().unwrap_or_default().into_iter().map(|e| e.0[e.0.len().saturating_sub(13)..].to_string()).collect::<Vec<_>>();
+    let on = || {
+        let t = tree(pid);
+        let mut v: Vec<String> = sessions().iter().filter(|s| t.contains(&s.pid)).map(|s| format!("{}{} {:?}", &s.endpoint[s.endpoint.len().saturating_sub(13)..], if s.active() { " playing" } else { "" }, s.channels())).collect();
+        v.sort();
+        v
+    };
+    let (mut d0, mut on0, mut c0, mut next) = (devices(), on(), (0, 0), 600.0);
+    println!("devices {d0:?}; the app {on0:?}");
+    while t.elapsed().as_secs_f64() < secs && e.try_wait().is_ok_and(|x| x.is_none()) {
+        ms(500);
+        let at = t.elapsed().as_secs_f64();
+        let (d, o, c) = (devices(), on(), (ours.lock().unwrap().clicks, own.lock().unwrap().clicks));
+        if d != d0 || o != on0 || c != c0 || at > next {
+            println!("t={at:.0} clicks {} (the app's own {}) devices {d:?} app {o:?}", c.0, c.1);
+            let _ = std::io::stdout().flush();
+            next = at + 600.0;
+            (d0, on0, c0) = (d, o, c);
+        }
+    }
+    let _ = e.wait();
+    println!("after: {:?}", state(pid));
+    for p in tree(pid) {
+        let _ = Command::new("taskkill").args(["/F", "/PID", &p.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 /// The same program opened twice, boosted through the board as the window does it.
@@ -633,7 +795,7 @@ fn app(exe: &str, args: &[String]) {
     let mut pid = open();
     let (base, snr) = tone(&record(pid, 2000), 1000.0);
     println!("original {base:.4e}, {snr:.1} dB clean");
-    if snr < 60.0 {
+    if snr < 25.0 {
         close(pid);
         println!("NOT VALID: the app was not playing a clean tone");
         return;

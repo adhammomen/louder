@@ -1,5 +1,5 @@
 //! Boosts one app: turn it down, capture it, play it back louder.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -86,6 +86,10 @@ pub struct Shared {
     done: AtomicU64,
     kick: Mutex<bool>,
     kicked: Condvar,
+    /// Loudest sample the tap gave since the last look, as bits. Exactly zero means it gave us nothing at all.
+    heard: AtomicU32,
+    /// Sessions we cannot hear. Windows lets nobody listen to a call, and turning one down would silence it.
+    deaf: Mutex<HashMap<String, Sess>>,
     /// A session we hold was found turned up again.
     loose: AtomicBool,
     /// Device the app plays on.
@@ -106,6 +110,10 @@ impl Shared {
     }
     pub fn set_eq(&self, band: usize, db: f32) {
         self.eq[band].store(db.to_bits(), Relaxed);
+    }
+    /// Part of the app cannot be heard, so it cannot be boosted.
+    pub fn deaf(&self) -> bool {
+        !self.deaf.lock().unwrap().is_empty()
     }
     /// Gives this app's volumes back.
     fn give_back(&self) {
@@ -152,6 +160,8 @@ impl Boost {
             done: AtomicU64::new(0),
             kick: Mutex::new(false),
             kicked: Condvar::new(),
+            heard: AtomicU32::new(0),
+            deaf: Mutex::new(HashMap::new()),
             loose: AtomicBool::new(false),
             endpoint: Mutex::new(None),
             endpoint_rev: AtomicU64::new(0),
@@ -164,6 +174,9 @@ impl Boost {
                 f.extend(tree(pid));
             }
             if s.pid == me || !f.contains(&s.pid) || s2.stop.load(SeqCst) {
+                return;
+            }
+            if s2.deaf.lock().unwrap().contains_key(&s.id) {
                 return;
             }
             s2.made.fetch_add(1, SeqCst);
@@ -179,10 +192,16 @@ impl Boost {
             mixer.sessions().into_iter().find(|s| f.contains(&s.pid) && s.active()).map(|s| s.endpoint)
         };
         *sh.endpoint.lock().unwrap() = on.clone();
-        let render = Render::timed(on.as_deref(), None, Some(&sh.timing.tick)).map_err(|e| format!("cannot open the sound device: {e}"))?;
+        let render = Render::timed(on.as_deref(), None, Some(&sh.timing.tick)).map_err(|e| match e.code().0 as u32 {
+            0x8889_000A => "another program has the sound device to itself".to_string(),
+            _ => format!("cannot open the sound device: {e}"),
+        })?;
         render.start().map_err(|e| format!("cannot start the sound device: {e}"))?;
         let (loopback, phase) = phase::open(pid, &sh.timing, 10).map_err(|e| format!("cannot listen to the app: {e}"))?;
         sh.timing.set_phase(phase);
+        if cannot_hear(&loopback, &mixer, &sh) {
+            return Err(CALL.into());
+        }
         if !adopt(&sh, &mixer, pid, me) {
             sh.stop.store(true, SeqCst);
             sh.give_back();
@@ -218,6 +237,30 @@ impl Drop for Boost {
     }
 }
 
+/// Why a call cannot be boosted.
+pub const CALL: &str = "Windows does not let other programs hear calls";
+/// A session's own meter above this means that it is making sound.
+const AUDIBLE: f32 = 2e-4;
+
+/// True when the app is making sound and the tap gives nothing. Looks before anything is turned down.
+fn cannot_hear(lb: &Loopback, mixer: &Mixer, sh: &Shared) -> bool {
+    let f = sh.family.lock().unwrap().clone();
+    let all: Vec<Sess> = mixer.sessions().into_iter().filter(|s| f.contains(&s.pid) && s.active()).collect();
+    let (t, mut buf, mut loud) = (Instant::now(), vec![], 0);
+    while t.elapsed() < Duration::from_millis(150) {
+        lb.wait(20);
+        while let Ok(Some(_)) = lb.read(&mut buf) {}
+        if buf.iter().any(|v| v[0] != 0.0 || v[1] != 0.0) {
+            return false;
+        }
+        if all.iter().any(|s| s.peak() > AUDIBLE) {
+            loud += 1;
+        }
+    }
+    // The tap is about 40 ms behind the meter.
+    loud > 6
+}
+
 /// Finds the app's sessions and turns each one down, journal first. False when the journal cannot be written: then
 /// nothing new stays turned down, because after a crash nobody would know what to put back.
 fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) -> bool {
@@ -226,7 +269,9 @@ fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) -> bool {
         f.extend(tree(pid));
         f.clone()
     };
-    let all: Vec<Sess> = mixer.sessions().into_iter().filter(|s| s.pid != me && family.contains(&s.pid)).collect();
+    let deaf: HashSet<String> = sh.deaf.lock().unwrap().keys().cloned().collect();
+    let all: Vec<Sess> =
+        mixer.sessions().into_iter().filter(|s| s.pid != me && family.contains(&s.pid) && !deaf.contains(&s.id)).collect();
     let fresh: Vec<Sess> = {
         let held = sh.keeper.held.lock().unwrap();
         all.iter().filter(|s| !held.contains_key(&s.id)).cloned().collect()
@@ -297,14 +342,46 @@ fn discover(sh: Arc<Shared>, mut mixer: Mixer, pid: u32, me: u32) {
 
 /// Checks every 15 ms that every session is still turned down. Asking Windows can take 15 ms or more when it is busy,
 /// so this must never happen on the audio thread.
+///
+/// Also gives back whatever turns out to be silent in the tap while its own meter moves.
 fn sentry(sh: Arc<Shared>) {
     init();
+    let mut silent: HashMap<String, u32> = HashMap::new();
+    let mut round = 0u32;
     while !sh.stop.load(SeqCst) {
         let f = sh.family.lock().unwrap().clone();
         let held: Vec<Sess> = sh.keeper.held.lock().unwrap().values().filter(|s| f.contains(&s.pid)).cloned().collect();
         if held.iter().any(|s| s.first_channel().is_some_and(|v| !down(v)) && s.active()) {
             sh.loose.store(true, SeqCst);
             sh.wake();
+        }
+        round += 1;
+        if round % 4 == 0 {
+            if f32::from_bits(sh.heard.swap(0, SeqCst)) > 0.0 {
+                silent.clear();
+                // We do hear something. If only a given-up session is making sound, we were wrong about it, for
+                // instance because the whole computer stood still for a moment: take it back.
+                let mut deaf = sh.deaf.lock().unwrap();
+                if !deaf.is_empty() && !held.iter().any(|s| s.peak() > AUDIBLE / 4.0) {
+                    let n = deaf.len();
+                    deaf.retain(|_, s| s.peak() <= AUDIBLE);
+                    if deaf.len() < n {
+                        sh.made.fetch_add(1, SeqCst);
+                        sh.wake();
+                    }
+                }
+            } else {
+                for s in &held {
+                    let n = silent.entry(s.id.clone()).or_insert(0);
+                    *n = if s.peak() > AUDIBLE { *n + 1 } else { 0 };
+                    // Longer than the tap is ever behind, as short as possible otherwise.
+                    if *n >= 4 {
+                        sh.deaf.lock().unwrap().insert(s.id.clone(), s.clone());
+                        sh.keeper.put_back(|x| x.id == s.id);
+                        silent.remove(&s.id);
+                    }
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -454,6 +531,7 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
             // Never amplify something that is not turned down. That would be painfully loud.
             let pk = inb.iter().fold(0.0f32, |m, v| m.max(v[0].abs()).max(v[1].abs()));
             let bad = pk > ATT * 1.5 || sh.made.load(SeqCst) != sh.done.load(SeqCst) || sh.loose.swap(false, SeqCst);
+            sh.heard.fetch_max(pk.to_bits(), Relaxed);
             if bad {
                 st.mutes.fetch_add(1, Relaxed);
                 hold = 4800;
