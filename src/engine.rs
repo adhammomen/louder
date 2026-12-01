@@ -14,6 +14,8 @@ use crate::wasapi::*;
 const SLACK: f64 = 5.0;
 const SLACK_MAX: f64 = 17.0;
 const PERIOD: f64 = 480.0;
+/// How much faster than the app we may play to use up what is too much in hand: 250 millionths, less than half a cent.
+const SHED: f64 = 250e-6;
 const LOOK: usize = 72;
 
 #[derive(Default)]
@@ -24,6 +26,8 @@ pub struct Stats {
     pub gaps: AtomicU64,
     pub mutes: AtomicU64,
     pub reopens: AtomicU64,
+    /// Times the app stopped giving sound for a moment.
+    pub pauses: AtomicU64,
     slack: AtomicU64,
     /// Largest delay between two wake-ups, in microseconds.
     pub late: AtomicU64,
@@ -52,13 +56,14 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "blocks {} underruns {} trims {} gaps {} mutes {} reopens {} queue {:.1} ms slack {:.1} ms drift {:+.1} ppm late {:.1} ms age {:.1} ms peak {:.4}",
+            "blocks {} underruns {} trims {} gaps {} mutes {} reopens {} pauses {} queue {:.1} ms slack {:.1} ms drift {:+.1} ppm late {:.1} ms age {:.1} ms peak {:.4}",
             self.blocks.load(Relaxed),
             self.underruns.load(Relaxed),
             self.trims.load(Relaxed),
             self.gaps.load(Relaxed),
             self.mutes.load(Relaxed),
             self.reopens.load(Relaxed),
+            self.pauses.load(Relaxed),
             self.queue_ms(),
             f64::from_bits(self.slack.load(Relaxed)),
             self.ppm(),
@@ -409,6 +414,11 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
     // Samples the tap has delivered so far.
     let mut pos = 0i64;
     let mut spare: Vec<[f32; 2]> = Vec::with_capacity(9600);
+    // What a switch to an earlier tap brought in all at once, and for how many packets the app has been silent.
+    let mut extra = 0.0f64;
+    // Packets to look at after a switch before judging how much that was, and the least seen in them.
+    let (mut settle, mut least) = (0u32, u32::MAX);
+    let mut quiet = 0u32;
     let mut waited = 0;
     let mut eq = Eq::default();
     let mut level = Level::default();
@@ -420,6 +430,8 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
     let begin = Instant::now();
     let mut woke = Instant::now();
     let mut last_pkt = Instant::now();
+    // When the latest packet was captured, and until when running dry is the app's doing: it stopped and started again.
+    let (mut last_q, mut paused) = (0u64, Instant::now());
     let trace = std::env::var_os("LO_TRACE").is_some();
     let mut hist = std::collections::VecDeque::with_capacity(16);
     let mut dump = 0;
@@ -454,6 +466,8 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                         out = o;
                         // Another device ticks at another moment.
                         time.set_phase(None);
+                        time.doubt.store(true, Relaxed);
+                        extra = 0.0;
                         target = phase::queue(None, slack);
                         let _ = out.silence((target + PERIOD) as u32);
                         let _ = out.start();
@@ -476,6 +490,16 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 time.arrived(came);
                 first = false;
             }
+            // A packet that only comes late was still captured on time. A step in the capture time means that there was
+            // nothing to capture.
+            if last_q > 0 && q.saturating_sub(last_q) > 125_000 {
+                paused = Instant::now() + Duration::from_millis(200);
+                st.pauses.fetch_add(1, Relaxed);
+                // Two taps need not come back from a pause in step: whatever was compared before counts no more.
+                time.breaks.fetch_add(1, Relaxed);
+                time.doubt.store(true, Relaxed);
+            }
+            last_q = q;
             time.note(pos, &inb);
             let a0 = pos;
             pos += inb.len() as i64;
@@ -486,14 +510,25 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 spare.clear();
                 while let Ok(Some(_)) = nx.tap.read(&mut spare) {}
                 nx.have.extend(spare.iter());
-                let skip = a0 - nx.at;
+                // Out of step with us since a pause: a place that does not exist.
+                let skip = if nx.breaks == time.breaks.load(Relaxed) { a0 - nx.at } else { -1 };
                 let n = inb.len();
+                // A tap that comes later in the cycle still has to bring this block. Wait for it, once, if there is time.
+                let later = time.phase().is_some_and(|p| nx.phase > p && nx.phase < p + 4.0 && nx.phase < 6.0);
+                if waited == 0 && later && skip >= 0 && nx.have.len() < skip as usize + n {
+                    nx.tap.wait(4);
+                    spare.clear();
+                    while let Ok(Some(_)) = nx.tap.read(&mut spare) {}
+                    nx.have.extend(spare.iter());
+                }
                 if skip >= 0 && nx.have.len() >= skip as usize + n {
                     for (i, v) in inb.iter_mut().enumerate() {
                         let (w, o) = ((i + 1) as f32 / n as f32, nx.have[skip as usize + i]);
                         *v = [v[0] + (o[0] - v[0]) * w, v[1] + (o[1] - v[1]) * w];
                     }
                     inb.extend(nx.have.iter().skip(skip as usize + n));
+                    (settle, least) = (4, u32::MAX);
+                    last_q = 0;
                     pos = a0 + inb.len() as i64;
                     time.set_phase(Some(nx.phase));
                     time.swaps.fetch_add(1, Relaxed);
@@ -534,6 +569,7 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 }
             }
             last_pkt = Instant::now();
+            let pause = Instant::now() < paused;
             st.blocks.fetch_add(1, Relaxed);
             aavg += (age - aavg) * 0.01;
             if fl & 1 != 0 && warm {
@@ -543,6 +579,10 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
             let pk = inb.iter().fold(0.0f32, |m, v| m.max(v[0].abs()).max(v[1].abs()));
             let bad = pk > ATT * 1.5 || sh.made.load(SeqCst) != sh.done.load(SeqCst) || sh.loose.swap(false, SeqCst);
             sh.heard.fetch_max(pk.to_bits(), Relaxed);
+            quiet = if pk > 0.0 { 0 } else { quiet.saturating_add(1) };
+            if pk > 0.0 {
+                time.sound.store(true, Relaxed);
+            }
             if bad {
                 st.mutes.fetch_add(1, Relaxed);
                 hold = 4800;
@@ -590,13 +630,35 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 qavg += (pad as f64 - qavg) * 0.005;
                 min_pad = min_pad.min(pad);
             }
-            target = phase::queue(time.phase(), slack);
+            // Too much in hand is used up slowly, or at once when nobody can hear it.
+            extra = if pad == 0 || open == 0.0 { 0.0 } else { (extra - k as f64 * SHED).max(0.0) };
+            let shed = if quiet > 2 { extra.min(k as f64) } else { 0.0 };
+            extra -= shed;
+            target = phase::queue(time.phase(), slack) + extra;
+            if pad == 0 || open == 0.0 {
+                settle = 0;
+            }
+            if settle > 0 {
+                // The first one still belongs to the old tap.
+                if settle < 4 {
+                    least = least.min(pad);
+                }
+                settle -= 1;
+                if settle == 0 {
+                    extra = least as f64 - phase::queue(time.phase(), slack);
+                    extra = if extra > 240.0 { extra } else { 0.0 };
+                    target = phase::queue(time.phase(), slack) + extra;
+                } else {
+                    target = pad as f64;
+                }
+                min_pad = u32::MAX;
+            }
             if calm.elapsed() > Duration::from_secs(120) {
                 calm = Instant::now();
                 slack = (slack - 1.0).max(floor);
             }
             if pad == 0 {
-                if warm {
+                if warm && !pause {
                     st.underruns.fetch_add(1, Relaxed);
                     slack = phase::after_fault(time.phase(), slack, SLACK_MAX);
                     floor = (floor + 1.0).min(SLACK_MAX - 5.0);
@@ -607,9 +669,11 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 trim_at = Instant::now() + Duration::from_secs(5);
                 min_pad = u32::MAX;
             } else {
-                drift.ratio = pilot.step(pad as f64 - target, k as f64 / 48000.0);
+                let r = pilot.step(pad as f64 - target - shed, k as f64 / 48000.0);
+                drift.ratio = if extra > 0.0 { (r + SHED).min(1.0 + Pilot::MAX * 1e-6) } else { r };
             }
             let mut n = drift.run(&inb, &mut buf);
+            n -= (shed as usize).min(n);
             // While muted there is nothing to hear, so the queue can be set right at once, as soon as it is sure.
             if open == 0.0 {
                 let over = mid.add(pad as f64) - target;

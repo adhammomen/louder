@@ -14,15 +14,29 @@ fn ms(n: u64) {
     std::thread::sleep(Duration::from_millis(n));
 }
 
+/// The test note. Half a cycle is left over in 10 ms, so a block in the wrong place cannot hide.
+const HZ: f64 = 1050.0;
+
 /// A pretend app: plays a tone or noise. `two` opens a second session half way; `rate` pretends its clock is wrong.
 fn source(kind: &str, secs: f64, two: bool) {
-    let r = Render::new(None, None).unwrap();
+    let mut r = Render::new(None, None).unwrap();
     let mut r2: Option<Render> = None;
+    let mut rest = 0.0;
     let (mut n, mut n2, mut seed) = (0u64, 0u64, 88172645463325252u64);
     r.start().unwrap();
     let t = Instant::now();
     let tau = 2.0 * std::f64::consts::PI;
     while t.elapsed().as_secs_f64() < secs {
+        // Stops for a moment every three seconds, the way a player does between two files.
+        if kind == "pauses" && t.elapsed().as_secs_f64() > rest + 3.0 {
+            ms(60);
+            let _ = r.stop();
+            drop(r);
+            ms(40);
+            r = Render::new(None, None).unwrap();
+            let _ = r.start();
+            rest = t.elapsed().as_secs_f64();
+        }
         let k = r.size - r.pad().unwrap_or(0);
         let x: Vec<[f32; 2]> = (0..k)
             .map(|i| {
@@ -32,7 +46,7 @@ fn source(kind: &str, secs: f64, two: bool) {
                     seed ^= seed << 17;
                     AMP * (seed as f64 / u64::MAX as f64 * 2.0 - 1.0)
                 } else {
-                    AMP * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()
+                    AMP * (tau * HZ * ((n + i as u64) % 48000) as f64 / 48000.0).sin()
                 };
                 [v as f32; 2]
             })
@@ -188,7 +202,7 @@ impl Clicks {
         self.n += 1;
         if self.skip > 0 {
             self.skip -= 1;
-        } else if e > amp * 0.01 {
+        } else if e > amp * 4e-4 {
             self.clicks += 1;
             self.when.push(self.n as f64 / 48000.0);
             self.skip = 4800;
@@ -277,9 +291,9 @@ fn main() {
         Some("src") => return source(&a[1], num(2, 10.0), a.get(3).is_some_and(|x| x == "two")),
         Some("hear") => {
             let x = record(num(1, 0.0) as u32, 2000);
-            println!("{} samples, peak {:.6}, {:?}", x.len(), peak(&x), tone(&x, 1000.0));
+            println!("{} samples, peak {:.6}, {:?}", x.len(), peak(&x), tone(&x, HZ));
             let d = record_device(1500);
-            println!("device: peak {:.6}, {:?}", peak(&d), tone(&d, 1000.0));
+            println!("device: peak {:.6}, {:?}", peak(&d), tone(&d, HZ));
             return;
         }
         Some("special") => return special(&a[1], num(2, 10.0), num(3, 0.0)),
@@ -299,7 +313,7 @@ fn main() {
     slider(s.id(), 1.0);
     up(s.id());
     ms(300);
-    let (base, snr) = tone(&record(s.id(), 1500), 1000.0);
+    let (base, snr) = tone(&record(s.id(), 1500), HZ);
     assert!(snr > 100.0, "the reference recording is not clean, run again");
     say(format!("untouched: {base:.4e} (sent {AMP:.4e}), {snr:.1} dB, volume {}", vol(s.id())));
     kill(s);
@@ -312,8 +326,8 @@ fn main() {
             ms(3500);
             let (ro, ra) = (Rec::new(e.id()), Rec::new(s.id()));
             ms(2500);
-            let (ao, so) = tone(&ro.end().1, 1000.0);
-            let (al, _) = tone(&ra.end().1, 1000.0);
+            let (ao, so) = tone(&ro.end().1, HZ);
+            let (al, _) = tone(&ra.end().1, HZ);
             let last = finish(e);
             say(format!("gain {g}: x{:.4}, {so:.1} dB clean, original {:.1} dB below, after stop {} | {last}", ao / base, 20.0 * (ao / al).log10(), vol(s.id())));
             kill(s);
@@ -324,28 +338,58 @@ fn main() {
         // Measured in what goes to the speakers: the app's faint original and the engine's copy are both in there. A tap
         // on one process is useless for this, it can be a whole period off. Boosting by a tenth keeps the engine from
         // drowning the app, and the delay does not depend on the gain.
-        let (mut all, mut what) = (vec![], String::new());
-        for _ in 0..16 {
-            let s = src("noise", 20.0, false);
-            let e = eng(s.id(), 0.1, 8.0);
-            ms(3500);
-            for _ in 0..1 {
-                let x = record_device(2200);
-                let x: Vec<f32> = x[9600..].to_vec();
-                let best = (240usize..6000)
-                    .map(|lag| {
-                        let v: f64 = (0..x.len() - 6000).map(|i| x[i] as f64 * x[i + lag] as f64).sum();
-                        (v, lag)
-                    })
-                    .fold((0.0, 0), |m, x| if x.0 > m.0 { x } else { m });
-                all.push(best.1 as f64 / 48.0);
+        let delay = || {
+            let x = record_device(2200);
+            // Other sound on the computer drowns both.
+            if peak(&x) > 1e-3 {
+                return None;
             }
-            what = finish(e);
+            let x: Vec<f32> = x[9600..].to_vec();
+            let best = (240usize..6000)
+                .map(|lag| {
+                    let v: f64 = (0..x.len() - 6000).map(|i| x[i] as f64 * x[i + lag] as f64).sum();
+                    (v, lag)
+                })
+                .fold((0.0, 0), |m, x| if x.0 > m.0 { x } else { m });
+            Some(best.1 as f64 / 48.0)
+        };
+        let (mut all, mut what, mut tries) = (vec![], String::new(), 0);
+        while all.len() < 16 && tries < 60 {
+            tries += 1;
+            let s = src("noise", 90.0, false);
+            let mut e = eng(s.id(), 0.1, 60.0);
+            ms(3500);
+            match delay() {
+                Some(d) if d > 44.5 => {
+                    // It has to come down by itself.
+                    ms(44_000);
+                    let d2 = delay();
+                    what = finish(e);
+                    println!("{d:.1} ms at first, later {d2:?}; {what}");
+                    all.push(d);
+                }
+                d => {
+                    all.extend(d);
+                    let _ = e.kill();
+                    let _ = e.wait();
+                }
+            }
             kill(s);
-            ms(400);
+            ms(600);
+        }
+        if tries > 16 {
+            println!("{} starts left out: other sound was playing", tries - all.len());
         }
         say(format!("added delay at each of 16 starts: {}", all.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" ")));
         say(what);
+    }
+    if on("pause") {
+        let s = src("pauses", 100.0, false);
+        let e = eng(s.id(), 2.0, 80.0);
+        let last = finish(e);
+        say(format!("stopped and started every three seconds, after stop {} | {last}", vol(s.id())));
+        kill(s);
+        ms(600);
     }
     if on("kill") {
         let mut worst = 0;
@@ -532,7 +576,7 @@ fn soak(secs: f64, busy: bool, gain: f64) {
     }
     let gaps = Arc::new(AtomicU64::new(0));
     let listen = |pid: u32, amp: f64| {
-        let state = Arc::new(Mutex::new(Clicks::new(1000.0)));
+        let state = Arc::new(Mutex::new(Clicks::new(HZ)));
         let (st, gp, g2) = (state.clone(), gaps.clone(), go.clone());
         let th = std::thread::spawn(move || {
             init();
@@ -608,7 +652,7 @@ fn special(kind: &str, secs: f64, late: f64) {
                 let b = rc.GetBuffer(k).unwrap() as *mut [f32; 2];
                 for i in 0..k as usize {
                     let a = if t0.elapsed().as_secs_f64() < late { 0.0 } else { AMP };
-                    *b.add(i) = [(a * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as f32; 2];
+                    *b.add(i) = [(a * (tau * HZ * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as f32; 2];
                 }
                 rc.ReleaseBuffer(k, 0).unwrap();
                 n += k as u64;
@@ -640,7 +684,7 @@ fn special(kind: &str, secs: f64, late: f64) {
             };
             let b = b as *mut [i16; 2];
             for i in 0..k as usize {
-                *b.add(i) = [(16.0 * (tau * 1000.0 * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as i16; 2];
+                *b.add(i) = [(16.0 * (tau * HZ * ((n + i as u64) % 48000) as f64 / 48000.0).sin()) as i16; 2];
             }
             let _ = rc.ReleaseBuffer(k, 0);
             n += k as u64;
@@ -654,13 +698,13 @@ fn watch(secs: f64, gain: f64, exe: &str, args: &[String]) {
     let c = Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     ms(8000);
     let pid = lo::engine::follow(c.id()).unwrap_or(c.id());
-    let (base, snr) = tone(&record(pid, 2000), 1000.0);
+    let (base, snr) = tone(&record(pid, 2000), HZ);
     println!("boosting {pid}: {base:.4e}, {snr:.0} dB clean, {:?}", state(pid));
     let a = ["run".to_string(), pid.to_string(), gain.to_string(), (secs + 5.0).to_string(), "0.02".to_string()];
     let mut e = Command::new(lo_exe()).args(a).spawn().unwrap();
     ms(4000);
     let listen = |p: u32, amp: f64| {
-        let st = Arc::new(Mutex::new(Clicks::new(1000.0)));
+        let st = Arc::new(Mutex::new(Clicks::new(HZ)));
         let s2 = st.clone();
         std::thread::spawn(move || {
             init();
@@ -728,7 +772,7 @@ fn two(say: &dyn Fn(String)) {
             s.set_slider(0.0);
         }
         ms(1500);
-        let (amp, snr) = tone(&record(std::process::id(), 2000), 1000.0);
+        let (amp, snr) = tone(&record(std::process::id(), 2000), HZ);
         say(format!("  {} alone: x{:.3}, {snr:.0} dB clean", x.id(), amp / AMP));
         for s in sessions().iter().filter(|s| s.pid == y.id()) {
             s.set_slider(1.0);
@@ -793,7 +837,7 @@ fn app(exe: &str, args: &[String]) {
         }
     };
     let mut pid = open();
-    let (base, snr) = tone(&record(pid, 2000), 1000.0);
+    let (base, snr) = tone(&record(pid, 2000), HZ);
     println!("original {base:.4e}, {snr:.1} dB clean");
     if snr < 25.0 {
         close(pid);
@@ -803,12 +847,12 @@ fn app(exe: &str, args: &[String]) {
     for g in [2.0, 4.0] {
         let e = eng(pid, g, 45.0);
         ms(4000);
-        let (amp, snr) = tone(&record(e.id(), 3000), 1000.0);
-        let (leak, _) = tone(&record(pid, 1500), 1000.0);
+        let (amp, snr) = tone(&record(e.id(), 3000), HZ);
+        let (leak, _) = tone(&record(pid, 1500), HZ);
         // The app is recorded too: its own clicks are not ours.
         let (ro, ra) = (Rec::new(e.id()), Rec::new(pid));
         ms(30000);
-        let (mut c, mut own) = (Clicks::new(1000.0), Clicks::new(1000.0));
+        let (mut c, mut own) = (Clicks::new(HZ), Clicks::new(HZ));
         ro.end().1.iter().for_each(|y| c.feed(*y as f64, amp));
         let q = base * keep::ATT as f64;
         ra.end().1.iter().for_each(|y| own.feed(*y as f64, q));

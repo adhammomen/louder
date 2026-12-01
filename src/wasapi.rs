@@ -394,6 +394,9 @@ impl Render {
     pub fn start(&self) -> Result<()> {
         unsafe { self.client.Start() }
     }
+    pub fn stop(&self) -> Result<()> {
+        unsafe { self.client.Stop() }
+    }
     pub fn pad(&self) -> Result<u32> {
         unsafe { self.client.GetCurrentPadding() }
     }

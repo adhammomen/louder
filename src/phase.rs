@@ -15,10 +15,10 @@ const BLOCK: usize = 480;
 const REACH: usize = 3;
 /// Arrivals this soon after a tick belong to the one before.
 const EDGE: f64 = 1.1;
-/// Good arrivals, in milliseconds after the mixer's tick. The ticks themselves wander by about one, and a tap that comes
-/// right after a tick may still carry the block before: that costs a whole period.
-const BEST: f64 = 2.8;
-const GOOD: std::ops::Range<f64> = 2.0..4.2;
+/// Good arrivals, in milliseconds after the mixer's tick. The ticks themselves wander by about one, and a tap that opens
+/// too close after a tick may carry the block before for as long as it lives: that costs a whole period.
+const BEST: f64 = 3.9;
+const GOOD: std::ops::Range<f64> = 3.1..4.8;
 /// Beyond this a fresh tap is worth opening.
 const WORN: std::ops::Range<f64> = 1.6..6.0;
 
@@ -64,7 +64,8 @@ pub fn median_phase(ticks: &[u64], arrivals: &[u64]) -> Option<f64> {
 ///
 /// Two taps deliver the very same blocks, so the answer is a whole number of blocks and the samples are identical.
 /// `guess` comes from the clock. A steady note looks the same in many places, so the sound can confirm it but not find it.
-pub fn align(a: &[f32], b: &[f32], guess: isize) -> Option<isize> {
+/// The second half of the answer says whether the sound alone was enough to tell.
+pub fn align(a: &[f32], b: &[f32], guess: isize) -> Option<(isize, bool)> {
     let n = a.len().min(b.len()).saturating_sub(2 * REACH * BLOCK).min(8000);
     if n < 1000 {
         return None;
@@ -79,11 +80,12 @@ pub fn align(a: &[f32], b: &[f32], guess: isize) -> Option<isize> {
     };
     if xx <= 0.0 {
         // Silence says nothing: trust the clock.
-        return (guess.unsigned_abs() <= REACH * BLOCK && off(guess) <= 0.0).then_some(guess);
+        return (guess.unsigned_abs() <= REACH * BLOCK && off(guess) <= 0.0).then_some((guess, false));
     }
     let mut lags: Vec<isize> = (-(REACH as isize)..=REACH as isize).map(|k| k * BLOCK as isize).collect();
     lags.sort_by_key(|l| (l - guess).abs());
-    lags.into_iter().find(|l| off(*l) < xx * 1e-4)
+    lags.retain(|l| off(*l) < xx * 1e-4);
+    Some((*lags.first()?, lags.len() == 1))
 }
 
 /// Which tick's block an arrival carries, counted from the tick at `zero`. A tap that comes within a millisecond after a
@@ -91,6 +93,12 @@ pub fn align(a: &[f32], b: &[f32], guess: isize) -> Option<isize> {
 pub fn block_of(at: u64, zero: u64, phase: f64) -> i64 {
     let p = if phase < EDGE { phase + CYCLE } else { phase };
     (((at as f64 - zero as f64) / 1e4 - p) / CYCLE).round() as i64
+}
+
+/// How many blocks the running tap is behind a new one that carries the same sound `lag` samples further on, when the
+/// clock says they should be `apart` blocks from each other.
+pub fn behind(lag: isize, apart: i64) -> i64 {
+    -(lag as i64) / BLOCK as i64 - apart
 }
 
 /// A fresh tap, ready to take over from the running one.
@@ -101,6 +109,8 @@ pub struct Next {
     /// Position of `have[0]` in the new tap, counted in the old tap's samples.
     pub at: i64,
     pub phase: f64,
+    /// How many pauses there had been when it was compared.
+    pub breaks: u64,
 }
 
 /// What the audio thread and the timing thread tell each other.
@@ -120,6 +130,12 @@ pub struct Timing {
     /// The tap that was replaced. Closing it takes time the audio thread does not have.
     pub old: Mutex<Option<Loopback>>,
     pub swaps: AtomicU64,
+    /// Pauses in what the app delivers.
+    pub breaks: AtomicU64,
+    /// The app has made a sound lately.
+    pub sound: AtomicBool,
+    /// The running tap may be carrying old sound: nobody has compared it with another yet.
+    pub doubt: AtomicBool,
 }
 
 impl Timing {
@@ -135,6 +151,9 @@ impl Timing {
             next: Mutex::new(None),
             old: Mutex::new(None),
             swaps: AtomicU64::new(0),
+            breaks: AtomicU64::new(0),
+            sound: AtomicBool::new(false),
+            doubt: AtomicBool::new(true),
         }
     }
     pub fn phase(&self) -> Option<f64> {
@@ -201,7 +220,7 @@ pub fn open(pid: u32, t: &Timing, tries: usize) -> windows::core::Result<(Loopba
         let (mut ticks, mut arr, mut buf) = (vec![], vec![], vec![]);
         let begin = Instant::now();
         // The first packets come in a burst.
-        while begin.elapsed() < Duration::from_millis(130) && arr.len() < 8 {
+        while begin.elapsed() < Duration::from_millis(200) && arr.len() < 8 {
             match wait_two(&t.tick, l.event, 30) {
                 0 => {
                     ticks.push(now());
@@ -220,7 +239,13 @@ pub fn open(pid: u32, t: &Timing, tries: usize) -> windows::core::Result<(Loopba
             }
         }
         let Some(p) = median_phase(&ticks, &arr) else {
-            // No ticks or no packets: timing cannot be chosen here.
+            // Without ticks or packets timing cannot be chosen here.
+            if k < 2 && !ticks.is_empty() {
+                continue;
+            }
+            if best.is_some() {
+                break;
+            }
             return Ok((l, None));
         };
         let off = |p: f64| {
@@ -238,18 +263,31 @@ pub fn open(pid: u32, t: &Timing, tries: usize) -> windows::core::Result<(Loopba
     Ok((l, Some(p)))
 }
 
-/// Watches the phase, and prepares a fresh tap when the running one has drifted too far.
+/// What comparing the running tap with a fresh one showed.
+enum Found {
+    /// The fresh one is better.
+    Better(Next),
+    /// The running one is as early as a tap can be.
+    Same,
+    Unclear,
+}
+
+/// Watches the phase, and prepares a fresh tap when the running one has drifted too far or carries old sound.
 pub fn keep(t: Arc<Timing>, pid: u32, stop: impl Fn() -> bool) {
     init();
+    let forced = std::env::var("LO_SWAP").ok().and_then(|s| s.parse::<f64>().ok());
     let nap = |s: f64| {
         let b = Instant::now();
-        while b.elapsed().as_secs_f64() < s && !stop() {
+        let seen = t.breaks.load(Relaxed);
+        // After a pause the tap may arrive at another moment: look again at once.
+        while b.elapsed().as_secs_f64() < s && !stop() && (t.breaks.load(Relaxed) == seen || forced.is_some()) {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
     let mut fails = 0u32;
-    let forced = std::env::var("LO_SWAP").ok().and_then(|s| s.parse::<f64>().ok());
-    nap(3.0);
+    // Comparing costs a little, so an app that pauses all the time is not compared every time.
+    let mut compared = Instant::now() - Duration::from_secs(60);
+    nap(0.5);
     while !stop() {
         let p = t.measure();
         // A new tap is measured by the audio it delivers, so never overwrite it with a guess.
@@ -257,17 +295,30 @@ pub fn keep(t: Arc<Timing>, pid: u32, stop: impl Fn() -> bool) {
             t.set_phase(p);
         }
         let worn = p.is_some_and(|p| !WORN.contains(&p));
-        if (worn || forced.is_some()) && t.next.lock().unwrap().is_none() {
-            if let Some(n) = prepare(&t, pid, p.unwrap_or(0.0), forced.is_some()) {
-                *t.next.lock().unwrap() = Some(n);
-                fails = 0;
-            } else {
-                fails += 1;
+        let move_on = worn || forced.is_some();
+        // Only sound can show whether the tap is late.
+        let settled = fails > 0 || compared.elapsed() > Duration::from_secs(10);
+        let check = t.sound.swap(false, Relaxed) && p.is_some() && t.doubt.load(Relaxed) && settled;
+        if (move_on || check) && t.next.lock().unwrap().is_none() {
+            compared = Instant::now();
+            match prepare(&t, pid, p.unwrap_or(0.0), move_on, forced.is_some()) {
+                Found::Better(n) => {
+                    *t.next.lock().unwrap() = Some(n);
+                    fails = 0;
+                }
+                Found::Same => {
+                    t.doubt.store(false, Relaxed);
+                    fails = 0;
+                }
+                Found::Unclear => fails += 1,
             }
             t.listen.store(false, SeqCst);
         }
-        // When it does not work, for instance on a steady note, ask less and less often.
-        nap(forced.unwrap_or(15.0 * (1 << fails.min(4)) as f64));
+        // Until it is known that the tap is not a late one, ask again soon. When it does not work, for instance on a
+        // steady note, ask less and less often.
+        let more = (1 << fails.min(5)) as f64;
+        let first = t.doubt.load(Relaxed) && (check || p.is_none()) && fails < 4;
+        nap(forced.unwrap_or(if first { 0.5 * more } else { 15.0 * more.min(16.0) }));
         // Offered and not taken: the audio thread could not use it. Reading must not pile up in there.
         let left = t.next.lock().unwrap().take();
         let old = t.old.lock().unwrap().take();
@@ -275,14 +326,15 @@ pub fn keep(t: Arc<Timing>, pid: u32, stop: impl Fn() -> bool) {
     }
 }
 
-fn prepare(t: &Timing, pid: u32, old: f64, any: bool) -> Option<Next> {
+fn prepare(t: &Timing, pid: u32, old: f64, move_on: bool, any: bool) -> Found {
     urgent_thread();
     let r = (|| {
         let (tap, p) = open(pid, t, 8).ok()?;
         let p = p?;
-        if !any && !GOOD.contains(&p) && (p > old || p < WORN.start) && old < CYCLE - 1.0 {
+        if move_on && !any && !GOOD.contains(&p) && (p > old || p < WORN.start) && old < CYCLE - 1.0 {
             return None;
         }
+        let breaks = t.breaks.load(Relaxed);
         *t.heard.lock().unwrap() = (0, vec![]);
         t.listen.store(true, SeqCst);
         // Both deliver the same sound: compare a third of a second of it.
@@ -315,16 +367,31 @@ fn prepare(t: &Timing, pid: u32, old: f64, any: bool) -> Option<Next> {
         // The ends carry these blocks, by the clock.
         let zero = t.ticked.load(Relaxed);
         let apart = block_of(came, zero, p) - block_of(theirs, zero, old);
-        let lag = align(&a[sa..], &b[sb..], -(apart as isize) * BLOCK as isize)?;
-        if std::env::var_os("LO_TRACE").is_some() {
-            eprintln!("swap: {old:.2} to {p:.2}, blocks apart {apart}, lag {lag}");
+        if t.breaks.load(Relaxed) != breaks {
+            return None;
+        }
+        let found = align(&a[sa..], &b[sb..], -(apart as isize) * BLOCK as isize);
+        let trace = std::env::var_os("LO_TRACE").is_some();
+        if trace && found.is_none() {
+            eprintln!("swap: {old:.2} to {p:.2}, blocks apart {apart}, no match in {} and {}", a.len(), b.len());
+        }
+        let (lag, sure) = found?;
+        let late = behind(lag, apart);
+        if trace {
+            eprintln!("swap: {old:.2} to {p:.2}, blocks apart {apart}, lag {lag}, behind {late}, sure {sure}");
+        }
+        if late < 0 || (late > 0 && !sure) {
+            return None;
+        }
+        if late == 0 && !move_on {
+            return sure.then_some(Found::Same);
         }
         // a[sa + i] == b[sb + i + lag], and a[sa + i] is number at + sa + i.
         let first = at + sa as i64 - (sb as i64 + lag as i64);
-        Some(Next { tap, have: have.into(), at: first, phase: p })
+        Some(Found::Better(Next { tap, have: have.into(), at: first, phase: p, breaks }))
     })();
     calm_thread();
-    r
+    r.unwrap_or(Found::Unclear)
 }
 
 #[cfg(test)]
@@ -352,7 +419,7 @@ mod tests {
         for lag in [-1440isize, -480, 0, 480, 960] {
             let a = &s[3000..19_000];
             let b = &s[(3000 - lag) as usize..(19_000 - lag) as usize];
-            assert_eq!(align(a, b, 0), Some(lag));
+            assert_eq!(align(a, b, 0), Some((lag, true)));
         }
     }
 
@@ -361,7 +428,7 @@ mod tests {
         let s = sound(80_000);
         assert_eq!(align(&s[..16_000], &s[50_000..66_000], 0), None);
         assert_eq!(align(&s[..16_000], &s[7..16_007], 0), None, "not a whole number of blocks");
-        assert_eq!(align(&[0.0; 16_000], &[0.0; 16_000], -480), Some(-480));
+        assert_eq!(align(&[0.0; 16_000], &[0.0; 16_000], -480), Some((-480, false)));
         assert_eq!(align(&[0.0; 16_000], &s[..16_000], 0), None);
         assert_eq!(align(&s[..500], &s[..500], 0), None);
     }
@@ -370,8 +437,19 @@ mod tests {
     fn on_a_steady_note_the_clock_decides() {
         let s: Vec<f32> = (0..20_000).map(|i| (i as f32 * std::f32::consts::TAU / 48.0).sin()).collect();
         for lag in [-960isize, -480, 0, 480] {
-            assert_eq!(align(&s[..16_000], &s[..16_000], lag), Some(lag));
+            assert_eq!(align(&s[..16_000], &s[..16_000], lag), Some((lag, false)));
         }
+    }
+
+    #[test]
+    fn a_late_tap_is_recognised() {
+        // The same sound sits further back in the new one than the clock explains.
+        assert_eq!(behind(-480, 0), 1);
+        assert_eq!(behind(-960, 1), 1);
+        assert_eq!(behind(-480, 1), 0);
+        assert_eq!(behind(0, 0), 0);
+        assert_eq!(behind(0, 1), -1);
+        assert_eq!(behind(480, 0), -1);
     }
 
     #[test]
