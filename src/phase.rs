@@ -13,6 +13,8 @@ pub const CYCLE: f64 = 10.0;
 /// What a tap delivers at a time, and how many of those two taps may be apart.
 const BLOCK: usize = 480;
 const REACH: usize = 3;
+/// Arrivals this soon after a tick belong to the one before.
+const EDGE: f64 = 1.1;
 /// Good arrivals, in milliseconds after the mixer's tick. The ticks themselves wander by about one, and a tap that comes
 /// right after a tick may still carry the block before: that costs a whole period.
 const BEST: f64 = 2.8;
@@ -29,6 +31,12 @@ pub fn queue(phase: Option<f64>, slack: f64) -> f64 {
         // Not known: room for the worst case.
         None => 540.0,
     }
+}
+
+/// The spare time to ask for after a fault: always more than there was, or nothing would change.
+pub fn after_fault(phase: Option<f64>, slack: f64, max: f64) -> f64 {
+    let had = phase.map_or(slack, |p| slack.max(CYCLE - p));
+    (had + 2.5).min(max)
 }
 
 /// Where in the cycle things arrive: the median, taken around the circle.
@@ -55,7 +63,8 @@ pub fn median_phase(ticks: &[u64], arrivals: &[u64]) -> Option<f64> {
 /// How far `b` runs ahead of `a`: a[i] is the same sound as b[i + lag]. None when they do not match.
 ///
 /// Two taps deliver the very same blocks, so the answer is a whole number of blocks and the samples are identical.
-pub fn align(a: &[f32], b: &[f32]) -> Option<isize> {
+/// `guess` comes from the clock. A steady note looks the same in many places, so the sound can confirm it but not find it.
+pub fn align(a: &[f32], b: &[f32], guess: isize) -> Option<isize> {
     let n = a.len().min(b.len()).saturating_sub(2 * REACH * BLOCK).min(8000);
     if n < 1000 {
         return None;
@@ -69,13 +78,19 @@ pub fn align(a: &[f32], b: &[f32]) -> Option<isize> {
         x.iter().zip(y).map(|(p, q)| (*p as f64 - *q as f64).powi(2)).sum()
     };
     if xx <= 0.0 {
-        // Silence can be joined anywhere, so join at the same place.
-        return (off(0) <= 0.0).then_some(0);
+        // Silence says nothing: trust the clock.
+        return (guess.unsigned_abs() <= REACH * BLOCK && off(guess) <= 0.0).then_some(guess);
     }
-    // Nearest first: a steady note matches itself in many places, and any of them joins without a click.
     let mut lags: Vec<isize> = (-(REACH as isize)..=REACH as isize).map(|k| k * BLOCK as isize).collect();
-    lags.sort_by_key(|l| l.abs());
+    lags.sort_by_key(|l| (l - guess).abs());
     lags.into_iter().find(|l| off(*l) < xx * 1e-4)
+}
+
+/// Which tick's block an arrival carries, counted from the tick at `zero`. A tap that comes within a millisecond after a
+/// tick still brings the block before.
+pub fn block_of(at: u64, zero: u64, phase: f64) -> i64 {
+    let p = if phase < EDGE { phase + CYCLE } else { phase };
+    (((at as f64 - zero as f64) / 1e4 - p) / CYCLE).round() as i64
 }
 
 /// A fresh tap, ready to take over from the running one.
@@ -96,6 +111,8 @@ pub struct Timing {
     n: AtomicU64,
     /// Milliseconds after the tick, as bits. NaN when unknown.
     phase: AtomicU64,
+    /// When the latest tick was seen.
+    ticked: AtomicU64,
     /// Copies of what the running tap delivers, while somebody wants them.
     listen: AtomicBool,
     heard: Mutex<(i64, Vec<f32>)>,
@@ -112,6 +129,7 @@ impl Timing {
             arrivals: std::array::from_fn(|_| AtomicU64::new(0)),
             n: AtomicU64::new(0),
             phase: AtomicU64::new(f64::NAN.to_bits()),
+            ticked: AtomicU64::new(0),
             listen: AtomicBool::new(false),
             heard: Mutex::new((0, vec![])),
             next: Mutex::new(None),
@@ -185,7 +203,10 @@ pub fn open(pid: u32, t: &Timing, tries: usize) -> windows::core::Result<(Loopba
         // The first packets come in a burst.
         while begin.elapsed() < Duration::from_millis(130) && arr.len() < 8 {
             match wait_two(&t.tick, l.event, 30) {
-                0 => ticks.push(now()),
+                0 => {
+                    ticks.push(now());
+                    t.ticked.store(now(), Relaxed);
+                }
                 1 => {
                     let w = now();
                     while let Ok(Some(_)) = l.read(&mut buf) {
@@ -269,22 +290,35 @@ fn prepare(t: &Timing, pid: u32, old: f64, any: bool) -> Option<Next> {
         let mut buf = vec![];
         let begin = Instant::now();
         let mut first = true;
+        let mut came = 0;
         while begin.elapsed() < Duration::from_millis(360) {
             tap.wait(20);
+            let w = now();
             while let Ok(Some((fl, _))) = tap.read(&mut buf) {
                 if fl & 1 != 0 && !first {
                     have.clear();
                 }
                 first = false;
+                came = w;
                 have.append(&mut buf);
             }
         }
-        let (at, a) = t.heard.lock().unwrap().clone();
+        let (at, a, theirs) = {
+            let h = t.heard.lock().unwrap();
+            let n = t.n.load(Relaxed);
+            (h.0, h.1.clone(), t.arrivals[n.wrapping_sub(1) as usize % 64].load(Relaxed))
+        };
         let b: Vec<f32> = have.iter().map(|v| v[0] + v[1]).collect();
         // Ends line up to within a couple of packets: compare from the end backwards.
         let n = a.len().min(b.len());
         let (sa, sb) = (a.len() - n, b.len() - n);
-        let lag = align(&a[sa..], &b[sb..])?;
+        // The ends carry these blocks, by the clock.
+        let zero = t.ticked.load(Relaxed);
+        let apart = block_of(came, zero, p) - block_of(theirs, zero, old);
+        let lag = align(&a[sa..], &b[sb..], -(apart as isize) * BLOCK as isize)?;
+        if std::env::var_os("LO_TRACE").is_some() {
+            eprintln!("swap: {old:.2} to {p:.2}, blocks apart {apart}, lag {lag}");
+        }
         // a[sa + i] == b[sb + i + lag], and a[sa + i] is number at + sa + i.
         let first = at + sa as i64 - (sb as i64 + lag as i64);
         Some(Next { tap, have: have.into(), at: first, phase: p })
@@ -318,18 +352,38 @@ mod tests {
         for lag in [-1440isize, -480, 0, 480, 960] {
             let a = &s[3000..19_000];
             let b = &s[(3000 - lag) as usize..(19_000 - lag) as usize];
-            assert_eq!(align(a, b), Some(lag));
+            assert_eq!(align(a, b, 0), Some(lag));
         }
     }
 
     #[test]
     fn only_the_same_sound_is_matched() {
         let s = sound(80_000);
-        assert_eq!(align(&s[..16_000], &s[50_000..66_000]), None);
-        assert_eq!(align(&s[..16_000], &s[7..16_007]), None, "not a whole number of blocks");
-        assert_eq!(align(&[0.0; 16_000], &[0.0; 16_000]), Some(0));
-        assert_eq!(align(&[0.0; 16_000], &s[..16_000]), None);
-        assert_eq!(align(&s[..500], &s[..500]), None);
+        assert_eq!(align(&s[..16_000], &s[50_000..66_000], 0), None);
+        assert_eq!(align(&s[..16_000], &s[7..16_007], 0), None, "not a whole number of blocks");
+        assert_eq!(align(&[0.0; 16_000], &[0.0; 16_000], -480), Some(-480));
+        assert_eq!(align(&[0.0; 16_000], &s[..16_000], 0), None);
+        assert_eq!(align(&s[..500], &s[..500], 0), None);
+    }
+
+    #[test]
+    fn on_a_steady_note_the_clock_decides() {
+        let s: Vec<f32> = (0..20_000).map(|i| (i as f32 * std::f32::consts::TAU / 48.0).sin()).collect();
+        for lag in [-960isize, -480, 0, 480] {
+            assert_eq!(align(&s[..16_000], &s[..16_000], lag), Some(lag));
+        }
+    }
+
+    #[test]
+    fn arrivals_are_put_in_the_right_block() {
+        let zero = 50_000_000u64;
+        let at = |block: i64, ms: f64| (zero as i64 + block * 100_000 + (ms * 1e4) as i64) as u64;
+        assert_eq!(block_of(at(7, 2.9), zero, 2.9), 7);
+        assert_eq!(block_of(at(7, 6.2), zero, 6.2), 7);
+        assert_eq!(block_of(at(7, 9.8), zero, 9.8), 7);
+        // Just after a tick: still the block before.
+        assert_eq!(block_of(at(8, 0.3), zero, 0.3), 7);
+        assert_eq!(block_of(at(-3, 4.0), zero, 4.0), -3);
     }
 
     #[test]
@@ -338,6 +392,19 @@ mod tests {
         assert_eq!(queue(Some(6.0), 5.0), 72.0);
         assert!(queue(Some(9.0), 5.0) > 200.0);
         assert_eq!(queue(None, 5.0), 540.0);
+    }
+
+    #[test]
+    fn every_fault_makes_the_queue_longer() {
+        for p in [0.2, 1.8, 3.0, 6.0, 9.5] {
+            let (mut slack, mut q) = (5.0, queue(Some(p), 5.0));
+            for _ in 0..3 {
+                slack = after_fault(Some(p), slack, 17.0);
+                let n = queue(Some(p), slack);
+                assert!(n >= q + 100.0, "phase {p}: {q} then {n}");
+                q = n;
+            }
+        }
     }
 
     #[test]

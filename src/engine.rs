@@ -403,10 +403,13 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
     let mut open = 0.0f32;
     let time = sh.timing.clone();
     let mut slack = SLACK;
+    // A computer that faults often keeps some of the extra room for good.
+    let mut floor = SLACK;
     let mut calm = Instant::now();
     // Samples the tap has delivered so far.
     let mut pos = 0i64;
     let mut spare: Vec<[f32; 2]> = Vec::with_capacity(9600);
+    let mut waited = 0;
     let mut eq = Eq::default();
     let mut level = Level::default();
     let mut target = phase::queue(time.phase(), slack);
@@ -498,8 +501,16 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                     if let Ok(mut o) = time.old.try_lock() {
                         *o = Some(old);
                     }
-                } else {
+                    waited = 0;
+                } else if waited < 10 {
+                    waited += 1;
                     *slot = Some(nx);
+                } else {
+                    // It should have fitted at once. Give it back: what it delivers must not pile up here.
+                    waited = 0;
+                    if let Ok(mut o) = time.old.try_lock() {
+                        *o = Some(nx.tap);
+                    }
                 }
             }
             let k = inb.len();
@@ -582,12 +593,13 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
             target = phase::queue(time.phase(), slack);
             if calm.elapsed() > Duration::from_secs(120) {
                 calm = Instant::now();
-                slack = (slack - 1.0).max(SLACK);
+                slack = (slack - 1.0).max(floor);
             }
             if pad == 0 {
                 if warm {
                     st.underruns.fetch_add(1, Relaxed);
-                    slack = (slack + 2.5).min(SLACK_MAX);
+                    slack = phase::after_fault(time.phase(), slack, SLACK_MAX);
+                    floor = (floor + 1.0).min(SLACK_MAX - 5.0);
                     calm = Instant::now();
                 }
                 let _ = out.silence(target as u32);
@@ -619,7 +631,8 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 if min_pad != u32::MAX && min_pad as f64 > target + 400.0 && n > 384 {
                     // The mixer once found less than a block and played silence instead.
                     if warm && begin.elapsed().as_secs() > 4 {
-                        slack = (slack + 1.0).min(SLACK_MAX);
+                        slack = phase::after_fault(time.phase(), slack, SLACK_MAX);
+                        floor = (floor + 1.0).min(SLACK_MAX - 5.0);
                         calm = Instant::now();
                     }
                     let cut = ((min_pad as f64 - target) as usize).min(n - 192);
