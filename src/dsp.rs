@@ -168,12 +168,38 @@ fn bessel(x: f64) -> f64 {
     s
 }
 
+/// The middle one of the last five readings. Windows reports the queue in steps of one period, and a reading taken
+/// just before or after the card's own step is a whole period off.
+#[derive(Default)]
+pub struct Middle {
+    last: [f64; 5],
+    n: usize,
+}
+
+impl Middle {
+    pub fn clear(&mut self) {
+        self.n = 0;
+    }
+    pub fn add(&mut self, v: f64) -> f64 {
+        self.last[self.n % 5] = v;
+        self.n += 1;
+        let mut s = self.last;
+        let s = &mut s[..self.n.min(5)];
+        s.sort_by(f64::total_cmp);
+        s[(s.len() - 1) / 2]
+    }
+    pub fn full(&self) -> bool {
+        self.n >= 5
+    }
+}
+
 /// Keeps the output queue at a target by steering the speed. Fed once per block.
 pub struct Pilot {
     avg: f64,
     slow: f64,
     pub ppm: f64,
     primed: bool,
+    mid: Middle,
 }
 
 impl Default for Pilot {
@@ -187,26 +213,30 @@ impl Pilot {
     pub const MAX: f64 = 300.0;
 
     pub fn new() -> Self {
-        Pilot { avg: 0.0, slow: 0.0, ppm: 0.0, primed: false }
+        Pilot { avg: 0.0, slow: 0.0, ppm: 0.0, primed: false, mid: Middle::default() }
     }
     pub fn reset(&mut self) {
         self.primed = false;
+        self.mid.clear();
     }
-    /// `err` = queued frames minus the target, `dt` = seconds since the last call. In the first
-    /// seconds it may hurry. Returns the ratio.
-    pub fn step(&mut self, err: f64, dt: f64, early: bool) -> f64 {
+    /// `err` = queued frames minus the target, `dt` = seconds since the last call. Returns the ratio.
+    pub fn step(&mut self, err: f64, dt: f64) -> f64 {
+        let err = self.mid.add(err);
+        if !self.mid.full() {
+            self.ppm = self.slow;
+            return 1.0 + self.ppm * 1e-6;
+        }
         if !self.primed {
             self.avg = err;
             self.primed = true;
         }
         self.avg += (err - self.avg) * (dt / 2.0).min(1.0);
         // Remove the error over about twenty seconds, and learn the steady drift over minutes.
-        let p = self.avg / (RATE as f64 * if early { 5.0 } else { 20.0 }) * 1e6;
-        if p.abs() < Self::MAX && !early {
+        let p = self.avg / (RATE as f64 * 20.0) * 1e6;
+        if p.abs() < Self::MAX {
             self.slow = (self.slow + p * dt / 120.0).clamp(-200.0, 200.0);
         }
-        let max = if early { 4.0 * Self::MAX } else { Self::MAX };
-        self.ppm = (p + self.slow).clamp(-max, max);
+        self.ppm = (p + self.slow).clamp(-Self::MAX, Self::MAX);
         1.0 + self.ppm * 1e-6
     }
 }
@@ -309,13 +339,34 @@ mod tests {
     }
 
     #[test]
+    fn pilot_ignores_stray_readings() {
+        let mut p = Pilot::new();
+        let mut worst = 0.0f64;
+        for i in 0..3000 {
+            let stray = if i % 8 < 2 { if i % 16 < 8 { -480.0 } else { 480.0 } } else { 0.0 };
+            p.step(stray, 0.01);
+            worst = worst.max(p.ppm.abs());
+        }
+        assert!(worst < 1.0, "steered by {worst} millionths");
+    }
+
+    #[test]
+    fn pilot_never_bends_the_pitch_audibly() {
+        let mut p = Pilot::new();
+        for _ in 0..3000 {
+            p.step(-480.0, 0.01);
+            assert!(p.ppm.abs() <= 300.0);
+        }
+    }
+
+    #[test]
     fn pilot_follows_a_wrong_clock() {
         for off in [-150.0, -4.0, 0.0, 4.0, 150.0] {
             let mut p = Pilot::new();
             let mut q = 900.0;
             let mut worst_late = 0.0f64;
             for i in 0..120_000 {
-                let r = p.step(q - 500.0, 0.01, i < 1000);
+                let r = p.step(q - 500.0, 0.01);
                 // 480 in at the capture clock, played at a clock `off` millionths faster.
                 q += 480.0 / r - 480.0 * (1.0 + off * 1e-6);
                 if i > 60_000 {

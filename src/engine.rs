@@ -290,6 +290,7 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
     let mut lim = Limiter::new(ceil, LOOK, 0.12);
     let mut drift = Drift::new();
     let mut pilot = Pilot::new();
+    let mut mid = Middle::default();
     let mut inb: Vec<[f32; 2]> = Vec::with_capacity(9600);
     let mut buf = vec![[0.0f32; 2]; 9600];
     let mut rev = sh.endpoint_rev.load(SeqCst);
@@ -458,18 +459,23 @@ fn audio(sh: Arc<Shared>, lb: Loopback, mut out: Render, pid: u32, ceil: f32) {
                 trim_at = Instant::now() + Duration::from_secs(5);
                 min_pad = u32::MAX;
             } else {
-                drift.ratio = pilot.step(pad as f64 - target, k as f64 / 48000.0, begin.elapsed().as_secs() < 15);
+                drift.ratio = pilot.step(pad as f64 - target, k as f64 / 48000.0);
             }
             let mut n = drift.run(&inb, &mut buf);
-            // While muted there is nothing to hear, so the queue can be set right at once.
-            if open == 0.0 || begin.elapsed() < Duration::from_millis(500) {
-                let over = pad as f64 - target;
-                if over > 0.0 {
-                    n -= (over as usize).min(n);
-                } else if open == 0.0 && pad > 0 && over < -1.0 {
-                    let _ = out.silence((-over) as u32);
+            // While muted there is nothing to hear, so the queue can be set right at once, as soon as it is sure.
+            if open == 0.0 {
+                let over = mid.add(pad as f64) - target;
+                if mid.full() && over.abs() > 1.0 {
+                    if over > 0.0 {
+                        n -= (over as usize).min(n);
+                    } else if pad > 0 {
+                        let _ = out.silence((-over) as u32);
+                    }
+                    mid.clear();
                 }
                 pilot.reset();
+            } else {
+                mid.clear();
             }
             // A long stall can leave a surplus that steering would take minutes to remove: cut it once, cross-faded.
             let mut off = 0;
