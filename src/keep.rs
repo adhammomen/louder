@@ -151,17 +151,24 @@ fn fit(o: &[f32], n: usize) -> Vec<f32> {
 /// Our own programs.
 pub const US: [&str; 2] = ["lo.exe", "louder.exe"];
 
-/// True while that process is alive and is really us, not a newer program that got the same number.
-fn ours(pid: u32) -> bool {
-    started(pid).is_some()
-        && processes().iter().any(|p| p.pid == pid && US.iter().any(|n| n.eq_ignore_ascii_case(&p.exe)))
+/// True while the process that wrote a journal is alive. A program that got the same number later started after the
+/// journal was written. The file name proves nothing: people rename programs, and browsers add a number to them.
+fn ours(pid: u32, journal: &Path) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let wrote = fs::metadata(journal).and_then(|m| m.modified()).ok();
+    let wrote = wrote.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    // Windows counts tenths of a microsecond from 1601. Some drives round file times, so allow three seconds.
+    let wrote = wrote.map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000);
+    matches!((started(pid), wrote), (Some(s), Some(w)) if s <= w + 30_000_000)
 }
 
 /// Journals whose owner is gone: a crash or a power cut.
 pub fn recover() -> usize {
     let mut n = 0;
     for (pid, path) in journals() {
-        if !ours(pid) {
+        if !ours(pid, &path) {
             n += restore(&path);
             let _ = fs::remove_file(path);
         }
@@ -182,7 +189,7 @@ pub fn sweep(all: &[Sess]) -> usize {
         if !read {
             read = true;
             for (pid, path) in journals() {
-                if ours(pid) {
+                if ours(pid, &path) {
                     live.extend(load(&path).into_keys().map(|k| app_of(&k).to_string()));
                 }
             }
@@ -265,6 +272,24 @@ mod tests {
         save(&p, &m).unwrap();
         assert_eq!(load(&p), m);
         save(&p, &m).unwrap();
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_journal_belongs_to_whoever_was_running_when_it_was_written() {
+        let d = std::env::temp_dir();
+        let mut c = std::process::Command::new("cmd").args(["/c", "ping -n 20 127.0.0.1 >nul"]).spawn().unwrap();
+        let p = d.join(format!("lo-own-{}.txt", c.id()));
+        fs::write(&p, "x").unwrap();
+        assert!(ours(c.id(), &p), "its writer is alive");
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(f);
+        assert!(!ours(c.id(), &p), "a newer program with the same number");
+        let _ = c.kill();
+        let _ = c.wait();
+        fs::write(&p, "x").unwrap();
+        assert!(!ours(c.id(), &p), "nobody alive");
         let _ = fs::remove_file(p);
     }
 
