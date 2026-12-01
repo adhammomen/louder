@@ -1,0 +1,24 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --profile minimal
+      - run: rustup default 1.100.1-x86_64-pc-windows-gnu
+      - run: cargo test --release --locked --lib
+      - run: cargo build --release --locked --bin louder
+      - run: Get-FileHash target/release/louder.exe
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: louder
+          path: target/release/louder.exe
+          retention-days: 7
