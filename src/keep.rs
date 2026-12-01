@@ -82,9 +82,12 @@ impl Keeper {
 }
 
 pub fn journal_dir() -> PathBuf {
-    std::env::var_os("LO_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
-    })
+    // Never beside the program: that folder may be read-only, and it may be a different one tomorrow.
+    let d = std::env::var_os("LO_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA").map(|p| Path::new(&p).join("Louder")).unwrap_or_else(std::env::temp_dir)
+    });
+    let _ = fs::create_dir_all(&d);
+    d
 }
 
 pub fn journal_of(pid: u32) -> PathBuf {

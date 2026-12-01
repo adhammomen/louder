@@ -175,7 +175,11 @@ impl Boost {
             }
         }));
         let loopback = Loopback::new(pid).map_err(|e| format!("cannot listen to the app: {e}"))?;
-        adopt(&sh, &mixer, pid, me);
+        if !adopt(&sh, &mixer, pid, me) {
+            sh.stop.store(true, SeqCst);
+            sh.give_back();
+            return Err("cannot write the file that puts volumes back after a crash".into());
+        }
         let want = sh.endpoint.lock().unwrap().clone();
         let render = Render::new(want.as_deref(), None).map_err(|e| {
             sh.give_back();
@@ -209,8 +213,9 @@ impl Drop for Boost {
     }
 }
 
-/// Finds the app's sessions and turns each one down, journal first.
-fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) {
+/// Finds the app's sessions and turns each one down, journal first. False when the journal cannot be written: then
+/// nothing new stays turned down, because after a crash nobody would know what to put back.
+fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) -> bool {
     let family = {
         let mut f = sh.family.lock().unwrap();
         f.extend(tree(pid));
@@ -223,7 +228,16 @@ fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) {
     };
     let fresh: Vec<Sess> = fresh.into_iter().filter(|s| sh.keeper.remember(s)).collect();
     if !fresh.is_empty() {
-        let _ = save(&journal_of(me), &sh.keeper.orig.lock().unwrap());
+        let mut orig = sh.keeper.orig.lock().unwrap();
+        if save(&journal_of(me), &orig).is_err() {
+            for s in &fresh {
+                if let Some(o) = orig.remove(&s.id) {
+                    s.set_channels(&o);
+                }
+            }
+            return false;
+        }
+        drop(orig);
         for s in &fresh {
             sh.keeper.held.lock().unwrap().insert(s.id.clone(), s.clone());
             sh.keeper.watch(s.pid);
@@ -243,6 +257,7 @@ fn adopt(sh: &Shared, mixer: &Mixer, pid: u32, me: u32) {
             sh.endpoint_rev.fetch_add(1, SeqCst);
         }
     }
+    true
 }
 
 /// Session discovery is far too slow for the audio thread, so it has its own.
