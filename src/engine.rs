@@ -408,9 +408,13 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
     let mut open = 0.0f32;
     let time = sh.timing.clone();
     let mut slack = SLACK;
-    // A computer that faults often keeps some of the extra room for good.
+    // A computer that faults often keeps some of the extra room; half an hour without a fault gives it back, one
+    // millisecond at a time, so a single upset (a device coming and going) does not cost delay for the whole session.
     let mut floor = SLACK;
     let mut calm = Instant::now();
+    let mut steady = Instant::now();
+    // LO_STEADY shortens the half hour, for tests only.
+    let give_back = Duration::from_secs(std::env::var("LO_STEADY").ok().and_then(|v| v.parse().ok()).unwrap_or(1800));
     // Samples the tap has delivered so far.
     let mut pos = 0i64;
     let mut spare: Vec<[f32; 2]> = Vec::with_capacity(9600);
@@ -657,12 +661,17 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                 calm = Instant::now();
                 slack = (slack - 1.0).max(floor);
             }
+            if floor > SLACK && steady.elapsed() > give_back {
+                steady = Instant::now();
+                floor = (floor - 1.0).max(SLACK);
+            }
             if pad == 0 {
                 if warm && !pause {
                     st.underruns.fetch_add(1, Relaxed);
                     slack = phase::after_fault(time.phase(), slack, SLACK_MAX);
                     floor = (floor + 1.0).min(SLACK_MAX - 5.0);
                     calm = Instant::now();
+                    steady = Instant::now();
                 }
                 let _ = out.silence(target as u32);
                 pilot.reset();
@@ -698,6 +707,7 @@ fn audio(sh: Arc<Shared>, mut lb: Loopback, mut out: Render, pid: u32, ceil: f32
                         slack = phase::after_fault(time.phase(), slack, SLACK_MAX);
                         floor = (floor + 1.0).min(SLACK_MAX - 5.0);
                         calm = Instant::now();
+                        steady = Instant::now();
                     }
                     let cut = ((min_pad as f64 - target) as usize).min(n - 192);
                     off = cut;
