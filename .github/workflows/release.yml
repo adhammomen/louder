@@ -1,0 +1,25 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --profile minimal
+      - run: rustup default 1.100.1-x86_64-pc-windows-gnu
+      - run: cargo test --release --locked --lib
+      - run: cargo build --release --locked --bin louder
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $hash = (Get-FileHash target/release/louder.exe -Algorithm SHA256).Hash.ToLower()
+          $notes = "Download ``louder.exe`` and run it. Windows 11, 64-bit.`n`nSHA-256: ``$hash```n`nSee the README for what has and has not been tested."
+          gh release create $env:TAG target/release/louder.exe --title "Louder $($env:TAG.TrimStart('v'))" --notes $notes
