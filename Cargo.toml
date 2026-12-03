@@ -1,8 +1,10 @@
 [package]
 name = "lo"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
+license = "GPL-3.0-or-later"
+repository = "https://github.com/adhammomen/louder"
 description = "Turn any Windows app up past 100%, without installing a driver."
 
 [dependencies.windows]
