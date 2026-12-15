@@ -1,4 +1,5 @@
-//! Starting with Windows: one value under the user's own Run key, nothing else.
+//! Starting with Windows. Run from a plain folder: one value under the user's own Run key, nothing else.
+//! Installed from the Store (a package): the package's own startup task, which the user can also switch in Settings.
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -31,12 +32,54 @@ fn read() -> Option<String> {
     (r.is_ok()).then(|| std::ffi::OsString::from_wide(&b[..len]).to_string_lossy().into_owned())
 }
 
+/// True when Windows runs this copy from an installed package (the Store build).
+pub fn packaged() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+        use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+        let mut n = 0u32;
+        unsafe { GetCurrentPackageFullName(&mut n, None) != APPMODEL_ERROR_NO_PACKAGE }
+    })
+}
+
+/// The startup task named in the package's manifest.
+const TASK: &str = "LouderStartup";
+
+/// Runs `f` against the package's startup task on a thread of its own, so the window's thread never waits on Windows.
+fn task<T: Send + 'static>(f: impl FnOnce(&windows::ApplicationModel::StartupTask) -> windows::core::Result<T> + Send + 'static) -> Option<T> {
+    std::thread::spawn(move || {
+        let t = windows::ApplicationModel::StartupTask::GetAsync(&windows::core::HSTRING::from(TASK))?.join()?;
+        f(&t)
+    })
+    .join()
+    .ok()?
+    .ok()
+}
+
+fn task_on(s: windows::ApplicationModel::StartupTaskState) -> bool {
+    use windows::ApplicationModel::StartupTaskState as S;
+    s == S::Enabled || s == S::EnabledByPolicy
+}
+
+/// True when this start was Windows starting the package at sign-in.
+pub fn started_by_windows() -> bool {
+    use windows::ApplicationModel::Activation::ActivationKind;
+    packaged() && windows::ApplicationModel::AppInstance::GetActivatedEventArgs().and_then(|a| a.Kind()).is_ok_and(|k| k == ActivationKind::StartupTask)
+}
+
 pub fn on() -> bool {
+    if packaged() {
+        return task(|t| t.State()).is_some_and(task_on);
+    }
     read().is_some()
 }
 
 /// Turns it on or off. False when Windows refuses.
 pub fn set(yes: bool) -> bool {
+    if packaged() {
+        return if yes { task(|t| t.RequestEnableAsync()?.join()).is_some_and(task_on) } else { task(|t| t.Disable()).is_some() };
+    }
     let k = key();
     unsafe {
         if !yes {
@@ -50,6 +93,9 @@ pub fn set(yes: bool) -> bool {
 
 /// If it is on and the program it names is gone, this one was moved here: correct it.
 pub fn repair() {
+    if packaged() {
+        return;
+    }
     if read().is_some_and(|c| program(&c).is_none_or(|p| !p.exists())) {
         set(true);
     }

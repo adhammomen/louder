@@ -23,7 +23,7 @@ fn main() -> eframe::Result {
         _ => {}
     }
     // Started by Windows at sign-in: no window.
-    let quiet = a.first().is_some_and(|x| x == "quiet");
+    let quiet = a.first().is_some_and(|x| x == "quiet") || login::started_by_windows();
     if !tray::only_one(quiet) {
         return Ok(());
     }
